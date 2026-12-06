@@ -1,0 +1,6 @@
+{
+  "name": "Veritas Search Chat",
+  "description": "AI chat workspace with modular real-time web search, TTL caching, automatic tool routing, and inline source citations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

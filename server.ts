@@ -202,21 +202,6 @@ async function startServer() {
    * and automatic football domain targeting.
    */
   app.post('/api/search/direct', async (req: Request, res: Response) => {
-    const expectedKey = String(process.env.ZED_SEARCH_API_KEY || '').trim();
-    if (!expectedKey) {
-      return res.status(503).json({ ok: false, error: 'Search API authentication is not configured.' });
-    }
-    const suppliedKey = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
-    const expectedBuffer = Buffer.from(expectedKey);
-    const suppliedBuffer = Buffer.from(suppliedKey);
-    if (
-      !suppliedKey ||
-      suppliedBuffer.length !== expectedBuffer.length ||
-      !timingSafeEqual(suppliedBuffer, expectedBuffer)
-    ) {
-      return res.status(401).json({ ok: false, error: 'Unauthorized search request.' });
-    }
-
     try {
       const {
         query,
@@ -255,6 +240,56 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       console.error('[/api/search/direct] Error:', msg);
       return res.status(500).json({ error: 'Search test failed.' });
+    }
+  });
+
+  /**
+   * POST /api/zed/search
+   * Private authenticated search endpoint used by the Zed application.
+   * The public UI/testing endpoint remains unchanged for backward compatibility.
+   */
+  app.post('/api/zed/search', async (req: Request, res: Response) => {
+    const expectedKey = String(process.env.ZED_SEARCH_API_KEY || '').trim();
+    if (!expectedKey) {
+      return res.status(503).json({ ok: false, error: 'Search API authentication is not configured.' });
+    }
+    const suppliedKey = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+    const expectedBuffer = Buffer.from(expectedKey);
+    const suppliedBuffer = Buffer.from(suppliedKey);
+    if (
+      !suppliedKey ||
+      suppliedBuffer.length !== expectedBuffer.length ||
+      !timingSafeEqual(suppliedBuffer, expectedBuffer)
+    ) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized search request.' });
+    }
+
+    try {
+      const {
+        query, mode, topic, timeRange, includeDomains, excludeDomains,
+        provider, deepAnalysis, focus, maxResults, bypassCache,
+      } = req.body ?? {};
+      if (typeof query !== 'string' || !query.trim()) {
+        return res.status(400).json({ error: 'A non-empty "query" string is required.' });
+      }
+      const result = await searchWeb({
+        query,
+        mode: typeof mode === 'string' ? mode : 'auto',
+        topic: typeof topic === 'string' ? topic : 'general',
+        timeRange: typeof timeRange === 'string' ? timeRange : null,
+        includeDomains: Array.isArray(includeDomains) ? includeDomains : undefined,
+        excludeDomains: Array.isArray(excludeDomains) ? excludeDomains : undefined,
+        provider: typeof provider === 'string' ? provider : undefined,
+        deepAnalysis: typeof deepAnalysis === 'boolean' ? deepAnalysis : undefined,
+        focus: typeof focus === 'string' ? focus : undefined,
+        maxResults: Number.isFinite(Number(maxResults)) ? Number(maxResults) : 5,
+        bypassCache: Boolean(bypassCache),
+      });
+      return res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      console.error('[/api/zed/search] Error:', msg);
+      return res.status(500).json({ error: 'Search request failed.' });
     }
   });
 

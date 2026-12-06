@@ -56,6 +56,7 @@ The named `searxng-cache` volume is retained by `docker compose down`; use `dock
 
 - `SEARXNG_URL`: SearXNG base URL used by the search provider. Compose overrides this to `http://searxng:8080` for the private Docker network.
 - `SEARXNG_SECRET`: required secret for the SearXNG instance. Keep it private and rotate it if exposed.
+- `ZED_SEARCH_API_KEY`: required shared bearer secret for Zed's authenticated `POST /api/search/direct` integration. Configure the same value as `WEB_SEARCH_SERVICE_API_KEY` in Zed; keep the service on a private network and never commit the secret.
 - `TAVILY_API_KEY`, `SERPER_API_KEY`, `BRAVE_API_KEY`: optional search fallbacks.
 - `GEMINI_API_KEY`: required for AI synthesis and chat.
 - Football API keys remain optional and are not required to run general web search.

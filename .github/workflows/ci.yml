@@ -27,6 +27,9 @@ jobs:
       - name: Build application
         run: npm run build
 
+      - name: Build production Docker image
+        run: docker build --tag web-search-service:ci .
+
       - name: Validate Docker Compose configuration
         env:
           SEARXNG_SECRET: ci-validation-only-not-a-real-secret

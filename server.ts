@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -201,6 +202,21 @@ async function startServer() {
    * and automatic football domain targeting.
    */
   app.post('/api/search/direct', async (req: Request, res: Response) => {
+    const expectedKey = String(process.env.ZED_SEARCH_API_KEY || '').trim();
+    if (!expectedKey) {
+      return res.status(503).json({ ok: false, error: 'Search API authentication is not configured.' });
+    }
+    const suppliedKey = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+    const expectedBuffer = Buffer.from(expectedKey);
+    const suppliedBuffer = Buffer.from(suppliedKey);
+    if (
+      !suppliedKey ||
+      suppliedBuffer.length !== expectedBuffer.length ||
+      !timingSafeEqual(suppliedBuffer, expectedBuffer)
+    ) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized search request.' });
+    }
+
     try {
       const {
         query,

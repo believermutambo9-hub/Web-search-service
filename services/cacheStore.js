@@ -3,6 +3,7 @@
  *
  * Tiered TTL presets:
  * - LIVE_SCORES: 2 minutes
+ * - LIVE_NEWS: 3 minutes
  * - GENERAL_SEARCH: 15 minutes
  * - NEWS_INTEL: 30 minutes
  * - STANDINGS_H2H: 6 hours
@@ -10,6 +11,7 @@
 
 export const CACHE_TTLS = {
   LIVE_SCORES: 2 * 60 * 1000, // 2 minutes
+  LIVE_NEWS: 3 * 60 * 1000, // 3 minutes
   GENERAL_SEARCH: 15 * 60 * 1000, // 15 minutes
   NEWS_INTEL: 30 * 60 * 1000, // 30 minutes
   STANDINGS_H2H: 6 * 60 * 60 * 1000, // 6 hours

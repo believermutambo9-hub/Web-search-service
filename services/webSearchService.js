@@ -10,15 +10,56 @@
  *   - "auto": Inspects query intent to route general queries vs. football intelligence cleanly.
  *
  * Resilience & Quality:
- * - Multi-engine fallback chain: DuckDuckGo + SearXNG (`SEARXNG_URL`) -> Tavily -> Serper -> Brave
+ * - Multi-engine fallback chain: DuckDuckGo + SearXNG (`SEARXNG_URL`) -> Tavily -> Serper -> Google News RSS / Gemini Grounding
  * - Per-provider circuit breaker & smart cooldowns (quota/auth, rate-limit, transient failures)
  * - Multi-engine result deduplication, metadata merging & consensus ranking
  * - SSRF-guarded original article verification (`getVerifiedArticle`)
  * - Tiered in-memory TTL caching (15m general, 2m live scores, 30m football intel) + stale outage fallback
  */
 
+import { GoogleGenAI } from '@google/genai';
 import { CACHE_TTLS, InMemoryTTLCache } from './cacheStore.js';
+import { logger } from './logger.js';
+import {
+  clearProviderCooldown,
+  extractAndIngestFromSearchResults,
+  getProviderCooldownInfo,
+  getProviderLookupCache,
+  getProviderLookupCacheStats,
+  isProviderCoolingDown,
+  listProviderCooldowns,
+  normalizeFixtureLookupKey,
+  recordProviderCooldown,
+  setProviderLookupCache,
+} from './memoryService.js';
+import { paceProviderCall } from './providerPacer.js';
 import { fetchAndVerifyArticle } from './ssrfGuard.js';
+import { formatZambiaDate } from './zambiaTime.js';
+
+let cachedGroundingAi = null;
+function getGroundingAiClient() {
+  const apiKey = normalizeSearchApiKey(process.env.GEMINI_API_KEY);
+  if (!apiKey) return null;
+  if (!cachedGroundingAi) {
+    cachedGroundingAi = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedGroundingAi;
+}
+
+function normalizeSearchApiKey(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!cleaned || /\s/.test(cleaned)) return '';
+  if (/^(?:MY|YOUR|REPLACE|PLACEHOLDER|CHANGEME|NULL|UNDEFINED)/i.test(cleaned)) return '';
+  return cleaned;
+}
 
 const DEFAULT_TIMEOUT_MS = 8000;
 const MIN_TIMEOUT_MS = 1500;
@@ -81,6 +122,21 @@ const MATCHUP_SPORTS_CONTEXT_REGEX =
 const LIVE_SCORE_KEYWORDS_REGEX =
   /\b(live score|live scores|score today|halftime|full time|kickoff today|today's matches|matches today)\b/i;
 
+const NEWS_INTENT_REGEX =
+  /\b(news|headline|headlines|breaking|latest|today|yesterday|this week|current events|update|updates|announced|announcement|earnings|election|summit|report)\b/i;
+
+const BREAKING_RECENCY_REGEX =
+  /\b(breaking|live news|right now|today|today's|latest news|headlines)\b/i;
+
+const LIVE_NEWS_CATEGORY_QUERIES = {
+  top: 'breaking world top news headlines today',
+  world: 'latest international world news geopolitics today',
+  technology: 'latest technology AI software cybersecurity news today',
+  business: 'latest business markets economy finance news today',
+  science: 'latest science space health research breakthroughs news',
+  sports: 'latest global sports football news headlines today',
+};
+
 const searchCache = new InMemoryTTLCache({ defaultTtlMs: CACHE_TTLS.GENERAL_SEARCH, maxEntries: 400 });
 const articleCache = new InMemoryTTLCache({ defaultTtlMs: CACHE_TTLS.NEWS_INTEL, maxEntries: 200 });
 const staleFallbackCache = new InMemoryTTLCache({
@@ -107,6 +163,7 @@ function recordProviderSuccess(name) {
   st.consecutiveFailures = 0;
   st.cooldownUntil = 0;
   st.lastError = null;
+  clearProviderCooldown(name);
 }
 
 function recordProviderFailure(name, errorMessage, httpStatus = null) {
@@ -115,38 +172,45 @@ function recordProviderFailure(name, errorMessage, httpStatus = null) {
   st.lastError = String(errorMessage || 'Provider error').slice(0, 180);
 
   const lower = st.lastError.toLowerCase();
-  if (
+  const isQuotaOrAuth =
     httpStatus === 401 ||
     httpStatus === 402 ||
+    httpStatus === 432 ||
     (httpStatus === 403 && !lower.includes('duckduckgo')) ||
+    lower.includes('resource_exhausted') ||
     lower.includes('credit') ||
     lower.includes('quota') ||
+    lower.includes('usage limit') ||
     lower.includes('exceeded') ||
-    lower.includes('unauthorized')
-  ) {
-    // Credit / key / quota exhaustion -> 10 minute cooldown
-    st.cooldownUntil = Date.now() + 10 * 60 * 1000;
-  } else if (
+    lower.includes('unauthorized');
+
+  const isRateLimit =
     httpStatus === 429 ||
     httpStatus === 202 ||
     lower.includes('rate-limit') ||
+    lower.includes('rate limit') ||
     lower.includes('captcha') ||
-    lower.includes('anti-bot')
-  ) {
-    // Rate limit / bot challenge -> 60 second cooldown
-    st.cooldownUntil = Date.now() + 60 * 1000;
-  } else if (
+    lower.includes('anti-bot');
+
+  const isTransientUnreachable =
     lower.includes('enotfound') ||
     lower.includes('econnrefused') ||
     lower.includes('fetch failed') ||
-    st.consecutiveFailures >= 2
-  ) {
-    // Unreachable host or repeated transient failure -> 2 minute cooldown
-    st.cooldownUntil = Date.now() + 2 * 60 * 1000;
+    st.consecutiveFailures >= 2;
+
+  if (isQuotaOrAuth || isRateLimit || isTransientUnreachable) {
+    const cooldownRec = recordProviderCooldown(name, {
+      httpStatus,
+      reason: st.lastError,
+    });
+    if (cooldownRec?.cooldownUntilMs) {
+      st.cooldownUntil = cooldownRec.cooldownUntilMs;
+    }
   }
 }
 
 function isProviderInCooldown(name) {
+  if (isProviderCoolingDown(name)) return true;
   const st = getProviderState(name);
   if (st.cooldownUntil > Date.now()) return true;
   if (st.cooldownUntil > 0 && st.cooldownUntil <= Date.now()) {
@@ -250,6 +314,17 @@ function normalizeDomainList(raw) {
     .map((d) => String(d || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0])
     .filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d))
     .slice(0, 10);
+}
+
+function normalizePublishedAt(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isNaN(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  return trimmed.slice(0, 40);
 }
 
 function applyDomainOperatorsToQuery(query, includeDomains = [], excludeDomains = []) {
@@ -505,12 +580,20 @@ const searchProviders = {
       ];
 
       let lastError = null;
-      for (const endpoint of endpoints) {
+      const deadlineMs = Date.now() + Math.max(1500, timeoutMs || DEFAULT_TIMEOUT_MS);
+      for (let i = 0; i < endpoints.length; i += 1) {
+        const endpoint = endpoints[i];
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 400) break;
+        const perAttemptTimeout =
+          i === 0 && endpoints.length > 1
+            ? Math.min(remainingMs, Math.max(2000, Math.round(timeoutMs * 0.6)))
+            : remainingMs;
         try {
           const response = await fetchWithTimeout(
             endpoint,
             { method: 'POST', headers, body },
-            timeoutMs,
+            perAttemptTimeout,
           );
 
           if (response.status === 202 || response.status === 429 || response.status === 403) {
@@ -518,7 +601,7 @@ const searchProviders = {
               `DuckDuckGo rate-limited or challenged (HTTP ${response.status})`,
               response.status,
             );
-            continue;
+            break;
           }
 
           if (!response.ok) {
@@ -529,7 +612,7 @@ const searchProviders = {
           const html = await response.text();
           if (/anomaly-modal|captcha/i.test(html)) {
             lastError = makeProviderError('DuckDuckGo anti-bot challenge triggered', 429);
-            continue;
+            break;
           }
 
           const parsed = parseDuckDuckGoHtml(html, maxResults);
@@ -601,7 +684,7 @@ const searchProviders = {
             title,
             url,
             publisher: item?.engine || getHostname(url),
-            publishedAt: typeof item?.publishedDate === 'string' ? item.publishedDate.slice(0, 10) : null,
+            publishedAt: normalizePublishedAt(item?.publishedDate),
             content: content || title,
             snippet: snippet || title,
             favicon: resolveFaviconUrl(url),
@@ -614,12 +697,12 @@ const searchProviders = {
 
   tavily: {
     name: 'tavily',
-    isConfigured: () => Boolean(process.env.TAVILY_API_KEY?.trim()),
+    isConfigured: () => Boolean(normalizeSearchApiKey(process.env.TAVILY_API_KEY)),
     async execute(
       query,
       { maxResults, searchDepth, topic, timeRange, includeDomains, excludeDomains, days, timeoutMs },
     ) {
-      const apiKey = process.env.TAVILY_API_KEY?.trim();
+      const apiKey = normalizeSearchApiKey(process.env.TAVILY_API_KEY);
       if (!apiKey) {
         throw makeProviderError('TAVILY_API_KEY is not configured');
       }
@@ -661,10 +744,11 @@ const searchProviders = {
 
       if (!response.ok) {
         const errorBody = await response.text().catch(() => '');
-        throw makeProviderError(
-          `Tavily API returned ${response.status}: ${errorBody.slice(0, 180)}`,
-          response.status,
-        );
+        const cleanSummary =
+          response.status === 432 || /usage limit|exceeds/i.test(errorBody)
+            ? `Tavily usage limit reached (HTTP ${response.status}); using fallback search feeds`
+            : `Tavily unavailable (HTTP ${response.status})`;
+        throw makeProviderError(cleanSummary, response.status);
       }
 
       const data = await response.json().catch(() => null);
@@ -682,7 +766,7 @@ const searchProviders = {
             title,
             url,
             publisher: getHostname(url),
-            publishedAt: typeof item?.published_date === 'string' ? item.published_date.slice(0, 10) : null,
+            publishedAt: normalizePublishedAt(item?.published_date),
             content,
             snippet,
             favicon,
@@ -749,7 +833,7 @@ const searchProviders = {
             title,
             url,
             publisher: item?.source || getHostname(url),
-            publishedAt: typeof item?.date === 'string' ? item.date : null,
+            publishedAt: normalizePublishedAt(item?.date),
             content,
             snippet,
             favicon: resolveFaviconUrl(url),
@@ -760,67 +844,142 @@ const searchProviders = {
     },
   },
 
-  brave: {
-    name: 'brave',
-    isConfigured: () => Boolean(process.env.BRAVE_API_KEY?.trim()),
+  google_news_rss: {
+    name: 'google_news_rss',
+    isConfigured: () => true, // Zero-key live RSS headlines fallback
     async execute(query, { maxResults, timeRange, includeDomains, excludeDomains, timeoutMs }) {
-      const apiKey = process.env.BRAVE_API_KEY?.trim();
-      if (!apiKey) {
-        throw makeProviderError('BRAVE_API_KEY is not configured');
-      }
-
       const effectiveQuery = applyDomainOperatorsToQuery(query, includeDomains, excludeDomains);
-      const endpoint = new URL('https://api.search.brave.com/res/v1/web/search');
-      endpoint.searchParams.set('q', effectiveQuery);
-      endpoint.searchParams.set('count', String(maxResults));
-      const braveFreshness = { day: 'pd', week: 'pw', month: 'pm', year: 'py' };
-      if (timeRange && braveFreshness[timeRange]) {
-        endpoint.searchParams.set('freshness', braveFreshness[timeRange]);
-      }
+      const whenSuffix =
+        timeRange === 'day'
+          ? ' when:1d'
+          : timeRange === 'week'
+            ? ' when:7d'
+            : timeRange === 'month'
+              ? ' when:30d'
+              : '';
+      const rssUrl = new URL('https://news.google.com/rss/search');
+      rssUrl.searchParams.set('q', `${effectiveQuery}${whenSuffix}`.trim());
+      rssUrl.searchParams.set('hl', 'en-US');
+      rssUrl.searchParams.set('gl', 'US');
+      rssUrl.searchParams.set('ceid', 'US:en');
 
       const response = await fetchWithTimeout(
-        endpoint.toString(),
+        rssUrl.toString(),
         {
           method: 'GET',
           headers: {
-            Accept: 'application/json',
-            'X-Subscription-Token': apiKey,
+            Accept: 'application/rss+xml, application/xml, text/xml',
+            'User-Agent': 'Mozilla/5.0 (compatible; NewsSearchBot/1.0)',
           },
         },
-        timeoutMs,
+        Math.min(timeoutMs, 6000),
       );
 
       if (!response.ok) {
-        const errorBody = await response.text().catch(() => '');
-        throw makeProviderError(
-          `Brave Search API returned ${response.status}: ${errorBody.slice(0, 180)}`,
-          response.status,
-        );
+        throw makeProviderError(`Google News RSS returned HTTP ${response.status}`, response.status);
       }
 
-      const data = await response.json().catch(() => null);
-      const rawResults = Array.isArray(data?.web?.results) ? data.web.results : [];
+      const xml = await response.text();
+      const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)];
+      const parsed = [];
 
-      return rawResults
-        .slice(0, maxResults)
-        .map((item) => {
-          const url = sanitizeHttpUrl(item?.url);
-          if (!url) return null;
-          const title = compactText(item?.title || url, 160);
-          const content = compactText(item?.description || '', DEFAULT_MAX_CONTENT_CHARS);
-          const snippet = compactText(item?.description || '', 230);
-          return {
-            title,
-            url,
-            publisher: getHostname(url),
-            publishedAt: typeof item?.age === 'string' ? item.age : null,
-            content,
-            snippet,
-            favicon: resolveFaviconUrl(url, item?.profile?.img),
-            provider: 'brave',
-          };
-        })
-        .filter(Boolean);
+      for (const match of items) {
+        if (parsed.length >= maxResults) break;
+        const block = match[1];
+        const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '';
+        const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
+        const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
+        const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
+        const sourceMatch = block.match(/<source(?:\s+url=["']([^"']+)["'])?[^>]*>([\s\S]*?)<\/source>/i);
+
+        const url = sanitizeHttpUrl(rawLink.trim());
+        if (!url) continue;
+
+        const cleanTitle = compactText(stripHtml(rawTitle), 160) || url;
+        const publisher = sourceMatch?.[2]
+          ? compactText(stripHtml(sourceMatch[2]), 60)
+          : getHostname(url);
+        const sourceDomainUrl = sourceMatch?.[1] ? sanitizeHttpUrl(sourceMatch[1]) : null;
+        const faviconUrl = resolveFaviconUrl(sourceDomainUrl || url);
+
+        let publishedAt = null;
+        if (rawPubDate) {
+          const ts = Date.parse(rawPubDate.trim());
+          if (!Number.isNaN(ts)) {
+            publishedAt = new Date(ts).toISOString();
+          }
+        }
+
+        const cleanDesc = compactText(stripHtml(rawDesc), 230) || cleanTitle;
+        parsed.push({
+          title: cleanTitle,
+          url,
+          publisher,
+          publishedAt,
+          content: cleanDesc,
+          snippet: cleanDesc,
+          favicon: faviconUrl,
+          provider: 'google_news_rss',
+        });
+      }
+
+      return parsed;
+    },
+  },
+
+  gemini_grounding: {
+    name: 'gemini_grounding',
+    isConfigured: () => Boolean(normalizeSearchApiKey(process.env.GEMINI_API_KEY)),
+    async execute(query, { maxResults, timeoutMs }) {
+      const client = getGroundingAiClient();
+      if (!client) {
+        throw makeProviderError('GEMINI_API_KEY is not configured for Search Grounding');
+      }
+      const timeoutToken = Symbol('gemini_grounding_timeout');
+      const perCallTimeout = Math.max(3000, Math.min(timeoutMs || 7000, 9000));
+      const response = await Promise.race([
+        client.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
+          contents: `Search live web news and team updates for: ${query}. Summarize confirmed injuries, suspensions, probable lineups, and recent form concisely.`,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        }),
+        new Promise((resolve) => setTimeout(() => resolve(timeoutToken), perCallTimeout)),
+      ]);
+
+      if (response === timeoutToken) {
+        const err = new Error(`Gemini Search Grounding timed out after ${perCallTimeout}ms`);
+        err.name = 'AbortError';
+        throw err;
+      }
+
+      const summaryText = compactText(response?.text || '', DEFAULT_MAX_CONTENT_CHARS);
+      const metadata = response?.candidates?.[0]?.groundingMetadata;
+      const chunks = Array.isArray(metadata?.groundingChunks) ? metadata.groundingChunks : [];
+      const results = [];
+      const seen = new Set();
+
+      for (const chunk of chunks) {
+        if (results.length >= maxResults) break;
+        const rawUri = chunk?.web?.uri;
+        const cleanUrl = sanitizeHttpUrl(rawUri);
+        if (!cleanUrl || seen.has(cleanUrl)) continue;
+        seen.add(cleanUrl);
+        const title = compactText(chunk?.web?.title || getHostname(cleanUrl), 160);
+        results.push({
+          title,
+          url: cleanUrl,
+          publisher: getHostname(cleanUrl),
+          publishedAt: null,
+          content: summaryText || title,
+          snippet: compactText(summaryText || title, 230),
+          favicon: resolveFaviconUrl(cleanUrl),
+          provider: 'gemini_grounding',
+        });
+      }
+
+      return results;
     },
   },
 };
@@ -899,24 +1058,29 @@ function formatSearchOutputs(query, normalizedResults) {
  * Determines engine order while prioritizing healthy (non-cooled-down) configured engines
  * and placing cooled-down engines at the tail as last-resort fallbacks.
  */
-function buildEngineRotation({ provider, deepAnalysis }) {
-  const zeroKeyOrder = ['duckduckgo', ...(searchProviders.searxng.isConfigured() ? ['searxng'] : [])];
-  const apiOrder = ['tavily', 'serper', 'brave'].filter((p) => searchProviders[p].isConfigured());
+function buildEngineRotation({ provider, deepAnalysis, topic }) {
+  const zeroKeyOrder = [
+    ...(topic === 'news' ? ['google_news_rss'] : []),
+    'duckduckgo',
+    ...(searchProviders.searxng.isConfigured() ? ['searxng'] : []),
+  ];
+  const apiOrder = ['tavily', 'serper'].filter((p) => searchProviders[p].isConfigured());
   const requested = provider && searchProviders[provider] ? provider : null;
 
   let baseOrder;
   if (requested) {
-    const rest = [...zeroKeyOrder, ...apiOrder].filter((p) => p !== requested);
-    baseOrder = [requested, ...rest];
-  } else if (deepAnalysis && apiOrder.length > 0) {
+    const rest = [...zeroKeyOrder, ...apiOrder, ...(topic !== 'news' ? ['google_news_rss'] : [])].filter(
+      (p) => p !== requested,
+    );
+    baseOrder = [requested, ...new Set(rest)];
+  } else if ((deepAnalysis || topic === 'news') && apiOrder.length > 0) {
     baseOrder = [...apiOrder, ...zeroKeyOrder];
   } else {
     baseOrder = [...zeroKeyOrder, ...apiOrder];
   }
 
   const healthy = baseOrder.filter((eng) => !isProviderInCooldown(eng));
-  const cooling = baseOrder.filter((eng) => isProviderInCooldown(eng));
-  return [...healthy, ...cooling];
+  return healthy.length > 0 ? healthy : baseOrder.filter((eng) => eng === 'duckduckgo' || eng === 'google_news_rss');
 }
 
 async function runSingleEngine(providerName, query, options) {
@@ -935,8 +1099,20 @@ async function runSingleEngine(providerName, query, options) {
     };
   }
 
+  if (isProviderInCooldown(providerName)) {
+    const info = getProviderCooldownInfo(providerName);
+    return {
+      ok: false,
+      provider: providerName,
+      results: [],
+      error: `${providerName} skipped (cooldown ${Math.ceil((info?.remainingMs || 0) / 1000)}s remaining)`,
+      latencyMs: 0,
+    };
+  }
+
   const startedAt = Date.now();
   try {
+    await paceProviderCall(`web:${providerName}`, 200);
     const results = await provider.execute(query, options);
     if (results.length > 0) {
       recordProviderSuccess(providerName);
@@ -951,7 +1127,12 @@ async function runSingleEngine(providerName, query, options) {
   } catch (err) {
     const isTimeout = err?.name === 'AbortError';
     const message = isTimeout ? `Timed out after ${options.timeoutMs}ms` : err?.message || 'Search error';
-    const httpStatus = typeof err?.httpStatus === 'number' ? err.httpStatus : null;
+    const httpStatus =
+      typeof err?.httpStatus === 'number'
+        ? err.httpStatus
+        : typeof err?.status === 'number'
+          ? err.status
+          : null;
     recordProviderFailure(providerName, message, httpStatus);
     return {
       ok: false,
@@ -973,6 +1154,8 @@ async function executeQueryWithFallback(query, options) {
   let ttlMs = CACHE_TTLS.GENERAL_SEARCH;
   if (options.mode === 'football') {
     ttlMs = LIVE_SCORE_KEYWORDS_REGEX.test(query) ? CACHE_TTLS.LIVE_SCORES : CACHE_TTLS.NEWS_INTEL;
+  } else if (options.topic === 'news') {
+    ttlMs = CACHE_TTLS.LIVE_NEWS;
   }
 
   const engineOrder = buildEngineRotation(options);
@@ -985,8 +1168,22 @@ async function executeQueryWithFallback(query, options) {
     ttlMs,
     async () => {
       const attempts = [];
+      const budgetMs = Math.min(
+        Number(options.totalBudgetMs) || Math.round((options.timeoutMs || DEFAULT_TIMEOUT_MS) * 1.35),
+        11000,
+      );
+      const deadlineMs = Date.now() + budgetMs;
+
       for (const engine of engineOrder) {
-        const outcome = await runSingleEngine(engine, query, options);
+        const remainingMs = deadlineMs - Date.now();
+        if (attempts.length > 0 && remainingMs < 600) {
+          break;
+        }
+        const effectiveTimeout = Math.max(800, Math.min(options.timeoutMs || DEFAULT_TIMEOUT_MS, remainingMs));
+        const outcome = await runSingleEngine(engine, query, {
+          ...options,
+          timeoutMs: effectiveTimeout,
+        });
         attempts.push({
           provider: engine,
           ok: outcome.ok,
@@ -1026,11 +1223,20 @@ async function executeQueryWithFallback(query, options) {
 /**
  * Enriches top search candidates with SSRF-guarded full article verification (`getVerifiedArticle`).
  */
-async function verifyTopResults(results, bypassCache = false, limit = 3) {
+async function verifyTopResults(results, bypassCache = false, limit = 3, timeoutMs = undefined) {
   const targets = results.slice(0, limit);
-  const verifications = await Promise.all(
-    targets.map((item) => getVerifiedArticle(item.url, item.title, bypassCache).catch(() => null)),
-  );
+  const overallCapMs = Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) + 400 : 4000;
+  const verifications = await Promise.race([
+    Promise.all(
+      targets.map((item) => {
+        if (getHostname(item.url) === 'news.google.com') {
+          return Promise.resolve(null);
+        }
+        return getVerifiedArticle(item.url, item.title, bypassCache, timeoutMs).catch(() => null);
+      }),
+    ),
+    new Promise((resolve) => setTimeout(() => resolve(targets.map(() => null)), overallCapMs)),
+  ]);
 
   let verifiedCount = 0;
   let allArticlesCached = verifications.length > 0;
@@ -1085,10 +1291,8 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
   const bypassCache = Boolean(options.bypassCache);
   const includeDomains = normalizeDomainList(options.includeDomains ?? options.include_domains);
   const excludeDomains = normalizeDomainList(options.excludeDomains ?? options.exclude_domains);
-  const provider =
-    typeof options.provider === 'string' && options.provider !== 'auto'
-      ? options.provider.trim().toLowerCase()
-      : undefined;
+  const rawProvider = typeof options.provider === 'string' ? options.provider.trim().toLowerCase() : '';
+  const provider = rawProvider && rawProvider !== 'auto' ? rawProvider : undefined;
   const focus = typeof options.focus === 'string' ? options.focus.trim().toLowerCase() : undefined;
 
   if (!cleanQuery) {
@@ -1125,12 +1329,21 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
   }
 
   const resolvedMode = footballMode ? 'football' : 'general';
+  const autoNewsIntent =
+    !footballMode &&
+    requestedTopic === 'general' &&
+    NEWS_INTENT_REGEX.test(cleanQuery);
   const effectiveTopic =
     requestedTopic !== 'general'
       ? requestedTopic
       : footballMode && LIVE_SCORE_KEYWORDS_REGEX.test(cleanQuery)
         ? 'news'
-        : 'general';
+        : autoNewsIntent
+          ? 'news'
+          : 'general';
+  const effectiveTimeRange =
+    timeRange ||
+    (effectiveTopic === 'news' && BREAKING_RECENCY_REGEX.test(cleanQuery) ? 'day' : null);
 
   let { deep: deepAnalysis, reason: deepSearchReason } = assessDeepSearchNeed(cleanQuery, {
     focus: footballMode ? focus : undefined,
@@ -1147,7 +1360,7 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
     maxResults: useDeep ? Math.max(requestedMaxResults, 8) : requestedMaxResults,
     searchDepth: useDeep ? 'advanced' : 'basic',
     topic: effectiveTopic,
-    timeRange,
+    timeRange: effectiveTimeRange,
     includeDomains,
     excludeDomains,
     days: options.days || 7,
@@ -1182,9 +1395,10 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
     queriesToRun.push(enrichedQuery);
   }
 
-  const batch = await Promise.all(
-    queriesToRun.map((q) => executeQueryWithFallback(q, engineOpts)),
-  );
+  const batch = [];
+  for (const q of queriesToRun) {
+    batch.push(await executeQueryWithFallback(q, engineOpts));
+  }
 
   // Merge, deduplicate, and preserve richest content/dates + multi-engine corroboration
   const mergedMap = new Map();
@@ -1272,7 +1486,7 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
   const providersUsed = [...providersUsedSet];
   let anyCached = batch.every((b) => b.cached);
   const totalLatencyMs = batch.reduce((s, b) => s + (b.latencyMs || 0), 0);
-  const staleKey = `stale:${resolvedMode}:${effectiveTopic}:${timeRange || 'any'}:${cleanQuery.toLowerCase()}`;
+  const staleKey = `stale:${resolvedMode}:${effectiveTopic}:${effectiveTimeRange || 'any'}:${cleanQuery.toLowerCase()}`;
 
   if (mergedResults.length === 0) {
     if (!bypassCache) {
@@ -1294,7 +1508,7 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
       query: cleanQuery,
       mode: resolvedMode,
       topic: effectiveTopic,
-      timeRange,
+      timeRange: effectiveTimeRange,
       provider: providersUsed[0] || engineOpts.provider || 'duckduckgo',
       providersUsed,
       attempts: allAttempts,
@@ -1314,20 +1528,34 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
 
   let verifiedArticleCount = 0;
   if (deepAnalysis) {
-    const verification = await verifyTopResults(mergedResults, bypassCache, 3);
-    mergedResults = verification.enriched;
-    verifiedArticleCount = verification.verifiedCount;
-    anyCached = anyCached && verification.allArticlesCached;
+    const verifyLimit = Number.isFinite(Number(options.verifyLimit)) ? Number(options.verifyLimit) : 3;
+    const verifyTimeoutMs = Number.isFinite(Number(options.verifyTimeoutMs))
+      ? Number(options.verifyTimeoutMs)
+      : undefined;
+    if (verifyLimit > 0) {
+      const verification = await verifyTopResults(mergedResults, bypassCache, verifyLimit, verifyTimeoutMs);
+      mergedResults = verification.enriched;
+      verifiedArticleCount = verification.verifiedCount;
+      anyCached = anyCached && verification.allArticlesCached;
+    }
   }
 
   const { llmContext, sources } = formatSearchOutputs(cleanQuery, mergedResults);
+
+  if (footballMode || /\bvs\.?\b|\b\d+\s*[-–:]\s*\d+\b/i.test(cleanQuery)) {
+    extractAndIngestFromSearchResults({
+      query: cleanQuery,
+      sources,
+      llmContext,
+    });
+  }
 
   const responsePayload = {
     ok: true,
     query: cleanQuery,
     mode: resolvedMode,
     topic: effectiveTopic,
-    timeRange,
+    timeRange: effectiveTimeRange,
     provider: providersUsed.join(', '),
     providersUsed,
     attempts: allAttempts,
@@ -1343,6 +1571,54 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
 
   staleFallbackCache.set(staleKey, responsePayload, STALE_FALLBACK_MAX_AGE_MS);
   return responsePayload;
+}
+
+/**
+ * Dedicated Live News Search across Tavily News, Serper News,
+ * SearXNG News, and Google News RSS (zero-key fallback) with 3-minute TTL caching.
+ */
+export async function searchLiveNews({
+  query = '',
+  category = 'top',
+  timeRange = 'day',
+  maxResults = 8,
+  provider = '',
+  deepAnalysis = false,
+  bypassCache = false,
+} = {}) {
+  const cleanCategory =
+    typeof category === 'string' && LIVE_NEWS_CATEGORY_QUERIES[category.trim().toLowerCase()]
+      ? category.trim().toLowerCase()
+      : 'top';
+  const cleanQuery = typeof query === 'string' ? query.trim() : '';
+  const effectiveQuery = cleanQuery || LIVE_NEWS_CATEGORY_QUERIES[cleanCategory];
+  const effectiveTimeRange = normalizeTimeRange(timeRange) || 'day';
+
+  const res = await searchWeb({
+    query: effectiveQuery,
+    mode: cleanCategory === 'sports' && /football|soccer|premier league|champions league/i.test(effectiveQuery) ? 'football' : 'general',
+    topic: 'news',
+    timeRange: effectiveTimeRange,
+    maxResults: Math.min(Math.max(Number(maxResults) || 8, 1), 10),
+    provider,
+    deepAnalysis: Boolean(deepAnalysis),
+    bypassCache: Boolean(bypassCache),
+  });
+
+  // Sort articles with verified timestamps first by recency when dates are available
+  const articles = [...(res.sources || [])]
+    .map((src) => ({
+      ...src,
+      publisher: src.provider === 'google_news_rss' ? src.title.split(' - ').slice(-1)[0] || getHostname(src.url) : getHostname(src.url),
+      publishedTimestamp: src.publishedAt && !Number.isNaN(Date.parse(src.publishedAt)) ? Date.parse(src.publishedAt) : 0,
+    }))
+    .sort((a, b) => b.publishedTimestamp - a.publishedTimestamp);
+
+  return {
+    ...res,
+    category: cleanCategory,
+    articles,
+  };
 }
 
 /**
@@ -1370,32 +1646,59 @@ export async function runMultiMarketMatchSearch({
     };
   }
 
+  const withSoftTimeout = (promise, ms) =>
+    Promise.race([
+      promise.catch(() => null),
+      new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+    ]);
+
   const [statsSearch, oddsSearch, injurySearch] = await Promise.all([
-    searchWeb({
-      query: `${matchup} ${cleanComp} team stats xG home away form half time corners cards averages`,
-      mode: 'football',
-      focus: 'stats',
-      deepAnalysis: true,
-      maxResults: 6,
-      bypassCache,
-    }),
-    searchWeb({
-      query: `${matchup} ${cleanComp} odds lines 1X2 over under asian handicap btts corners cards`,
-      mode: 'football',
-      focus: 'odds_markets',
-      deepAnalysis: true,
-      maxResults: 5,
-      bypassCache,
-    }),
-    searchWeb({
-      query: `${matchup} team news injuries suspensions predicted lineup`,
-      mode: 'football',
-      focus: 'injuries',
-      topic: 'news',
-      deepAnalysis: true,
-      maxResults: 5,
-      bypassCache,
-    }),
+    withSoftTimeout(
+      searchWeb({
+        query: `${matchup} ${cleanComp} team stats xG home away form half time corners cards averages`,
+        mode: 'football',
+        focus: 'stats',
+        deepAnalysis: true,
+        maxResults: 4,
+        verifyLimit: 1,
+        verifyTimeoutMs: 1800,
+        timeoutMs: 4200,
+        totalBudgetMs: 5000,
+        bypassCache,
+      }),
+      5800,
+    ),
+    withSoftTimeout(
+      searchWeb({
+        query: `${matchup} ${cleanComp} odds lines 1X2 over under asian handicap btts corners cards`,
+        mode: 'football',
+        focus: 'odds_markets',
+        deepAnalysis: true,
+        maxResults: 4,
+        verifyLimit: 1,
+        verifyTimeoutMs: 1800,
+        timeoutMs: 4200,
+        totalBudgetMs: 5000,
+        bypassCache,
+      }),
+      5800,
+    ),
+    withSoftTimeout(
+      searchWeb({
+        query: `${matchup} team news injuries suspensions predicted lineup`,
+        mode: 'football',
+        focus: 'injuries',
+        topic: 'news',
+        deepAnalysis: true,
+        maxResults: 4,
+        verifyLimit: 1,
+        verifyTimeoutMs: 1800,
+        timeoutMs: 4200,
+        totalBudgetMs: 5000,
+        bypassCache,
+      }),
+      5800,
+    ),
   ]);
 
   return {
@@ -1405,7 +1708,12 @@ export async function runMultiMarketMatchSearch({
   };
 }
 
-export async function getVerifiedArticle(rawUrl, expectedTitle = '', bypassCache = false) {
+export async function getVerifiedArticle(
+  rawUrl,
+  expectedTitle = '',
+  bypassCache = false,
+  timeoutMs = undefined,
+) {
   const canonical = canonicalizeUrl(rawUrl);
   if (!canonical) {
     return {
@@ -1420,48 +1728,487 @@ export async function getVerifiedArticle(rawUrl, expectedTitle = '', bypassCache
   const { value, cached } = await articleCache.getOrCompute(
     canonical,
     CACHE_TTLS.NEWS_INTEL,
-    () => fetchAndVerifyArticle(rawUrl, expectedTitle),
+    () => fetchAndVerifyArticle(rawUrl, expectedTitle, timeoutMs),
     { bypassCache },
   );
 
   return { ...value, cached };
 }
 
+const STRICT_NEWS_PREMATCH_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours pre-match
+const STRICT_NEWS_FINALIZED_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours finalized
+const STRICT_NEWS_CACHE_TTL_MS = STRICT_NEWS_PREMATCH_TTL_MS;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function buildBroadNewsFallbackQuery(query) {
+  return clampQueryLength(
+    String(query || '')
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+      .replace(/\b(manager press conference|suspension|suspended)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  );
+}
+
+/**
+ * Resilient Live Web News check for Stage 1 Check 2 (`webNews`):
+ *   1. Checks persistent SQLite `provider_lookup_cache` keyed by `(webNews, normalized_fixture_key, match_date_cat)`.
+ *   2. Skips any provider currently in shared `provider_cooldowns` (`429`, `432`, `403`, `RESOURCE_EXHAUSTED`).
+ *   3. Applies 200ms provider pacing and tries healthy Search API providers (`tavily`, `serper`)
+ *      before failing over cleanly to live zero-key web/news feeds (`google_news_rss`, `duckduckgo`, `gemini_grounding`).
+ *   4. Persists successful lookups for 3h pre-match or 12h once finalized.
+ */
+export async function searchStrictWebNews(
+  query,
+  {
+    homeTeam = '',
+    awayTeam = '',
+    competition = '',
+    date = '',
+    finalized = false,
+    timeoutMs = 8000,
+    retryCount = 1,
+    retryBackoffMs = 1500,
+    maxResults = 5,
+    topic = 'news',
+    timeRange = 'week',
+    bypassCache = false,
+    _providersMap = null,
+  } = {},
+) {
+  const startedAt = Date.now();
+  const cleanQuery = clampQueryLength(typeof query === 'string' ? query : '');
+  const broadenedQuery = buildBroadNewsFallbackQuery(cleanQuery);
+  const effectiveTimeoutMs = Math.max(50, Number(timeoutMs) || 8000);
+  const effectiveRetries = Math.max(0, Math.min(3, Number.isFinite(Number(retryCount)) ? Number(retryCount) : 1));
+  const effectiveBackoffMs = Math.max(0, Number.isFinite(Number(retryBackoffMs)) ? Number(retryBackoffMs) : 1500);
+  const effectiveMaxResults = Math.max(1, Math.min(10, Number(maxResults) || 5));
+  const matchDateCat = formatZambiaDate(date ? `${String(date).slice(0, 10)}T12:00:00+02:00` : new Date());
+  const fixtureKey = normalizeFixtureLookupKey({
+    homeTeam,
+    awayTeam,
+    competition,
+    query: cleanQuery,
+  });
+
+  if (!cleanQuery) {
+    return {
+      ok: false,
+      status: 'failed',
+      provider: 'none',
+      articlesCount: 0,
+      sources: [],
+      llmContext: '',
+      attempts: [],
+      cached: false,
+      cacheHit: false,
+      latencyMs: 0,
+      reason: 'Empty web news query',
+    };
+  }
+
+  const providerRegistry = _providersMap || searchProviders;
+  const paidCandidates = ['tavily', 'serper'].filter((p) =>
+    Boolean(providerRegistry[p]?.isConfigured?.()),
+  );
+  const liveFallbackCandidates = _providersMap
+    ? []
+    : ['google_news_rss', 'duckduckgo', 'gemini_grounding'].filter((p) =>
+        Boolean(providerRegistry[p]?.isConfigured?.()),
+      );
+
+  const baseConfigured = [...paidCandidates, ...liveFallbackCandidates];
+
+  if (baseConfigured.length === 0) {
+    return {
+      ok: false,
+      status: 'missing',
+      provider: 'none',
+      articlesCount: 0,
+      sources: [],
+      llmContext: '',
+      attempts: [],
+      cached: false,
+      cacheHit: false,
+      latencyMs: Date.now() - startedAt,
+      reason: 'No web news providers available',
+    };
+  }
+
+  const cacheKey = `strict-news-v3:${fixtureKey || cleanQuery.toLowerCase()}:${matchDateCat}:${topic}:${timeRange || 'any'}:${effectiveMaxResults}`;
+  if (!bypassCache && !_providersMap) {
+    const sqliteHit = fixtureKey
+      ? getProviderLookupCache({
+          sourceType: 'webNews',
+          fixtureKey,
+          matchDateCat,
+        })
+      : null;
+
+    if (
+      sqliteHit?.hit &&
+      sqliteHit.payload?.ok &&
+      Array.isArray(sqliteHit.payload.sources) &&
+      sqliteHit.payload.sources.length > 0
+    ) {
+      return {
+        ...sqliteHit.payload,
+        cached: true,
+        cacheHit: true,
+        cachedAtCat: sqliteHit.cachedAtCat,
+        latencyMs: 0,
+      };
+    }
+
+    const cachedHit = searchCache.get(cacheKey);
+    if (cachedHit && cachedHit.ok && Array.isArray(cachedHit.sources) && cachedHit.sources.length > 0) {
+      return {
+        ...cachedHit,
+        cached: true,
+        cacheHit: true,
+        latencyMs: 0,
+      };
+    }
+  }
+
+  const attempts = [];
+  let anyTimedOut = false;
+  let priorFailedProvider = null;
+  const providerNotes = [];
+
+  // Skip providers currently in cooldown cleanly so no quota/requests are wasted on exhausted APIs
+  const configured = [];
+  for (const p of baseConfigured) {
+    if (!_providersMap && isProviderInCooldown(p)) {
+      const cdInfo = getProviderCooldownInfo(p);
+      const remSec = Math.max(1, Math.ceil((cdInfo?.remainingMs || 0) / 1000));
+      const skipMsg = `${p} skipped (cooldown ${remSec}s${cdInfo?.httpStatus ? `, HTTP ${cdInfo.httpStatus}` : ''})`;
+      providerNotes.push(skipMsg);
+      attempts.push({
+        provider: p,
+        attempt: 0,
+        ok: false,
+        skippedCooldown: true,
+        httpStatus: cdInfo?.httpStatus ?? null,
+        latencyMs: 0,
+        resultCount: 0,
+        error: skipMsg,
+      });
+      priorFailedProvider = priorFailedProvider || p;
+      continue;
+    }
+    configured.push(p);
+  }
+
+  for (const providerName of configured) {
+    const providerImpl = providerRegistry[providerName];
+    const isZeroKeyFallback = liveFallbackCandidates.includes(providerName);
+    const maxAttemptsForProvider = isZeroKeyFallback ? 0 : effectiveRetries;
+
+    for (let attemptIdx = 0; attemptIdx <= maxAttemptsForProvider; attemptIdx += 1) {
+      if (attemptIdx > 0 && effectiveBackoffMs > 0) {
+        await sleepMs(effectiveBackoffMs);
+      }
+      const t0 = Date.now();
+      try {
+        if (!_providersMap) {
+          await paceProviderCall(`web:${providerName}`, 200);
+        }
+        let queryToRun = cleanQuery;
+        let rawResults = await providerImpl.execute(queryToRun, {
+          maxResults: effectiveMaxResults,
+          searchDepth: 'basic',
+          topic,
+          timeRange,
+          includeDomains: [],
+          excludeDomains: [],
+          timeoutMs: effectiveTimeoutMs,
+        });
+
+        let validResults = Array.isArray(rawResults)
+          ? rawResults.filter((r) => r && typeof r.url === 'string' && r.url.startsWith('http'))
+          : [];
+
+        // If a strict query with date/press-conference terms returns 0 on RSS/DDG, retry with broadened fixture query
+        if (validResults.length === 0 && isZeroKeyFallback && broadenedQuery && broadenedQuery !== cleanQuery) {
+          if (!_providersMap) {
+            await paceProviderCall(`web:${providerName}`, 200);
+          }
+          queryToRun = broadenedQuery;
+          rawResults = await providerImpl.execute(queryToRun, {
+            maxResults: effectiveMaxResults,
+            searchDepth: 'basic',
+            topic,
+            timeRange,
+            includeDomains: [],
+            excludeDomains: [],
+            timeoutMs: effectiveTimeoutMs,
+          });
+          validResults = Array.isArray(rawResults)
+            ? rawResults.filter((r) => r && typeof r.url === 'string' && r.url.startsWith('http'))
+            : [];
+        }
+
+        const latency = Date.now() - t0;
+        if (validResults.length > 0) {
+          if (!_providersMap) {
+            recordProviderSuccess(providerName);
+          }
+          const deduped = [];
+          const seen = new Set();
+          for (const item of validResults) {
+            const canon = canonicalizeUrl(item.url) || item.url;
+            if (seen.has(canon)) continue;
+            seen.add(canon);
+            deduped.push({ ...item, verified: false });
+          }
+
+          const { llmContext, sources } = formatSearchOutputs(queryToRun, deduped);
+          attempts.push({
+            provider: providerName,
+            attempt: attemptIdx + 1,
+            ok: true,
+            latencyMs: latency,
+            resultCount: sources.length,
+            error: null,
+          });
+
+          if (priorFailedProvider) {
+            logger.info(
+              `Web News failover succeeded via "${providerName}" (switched from "${priorFailedProvider}")`,
+              `${sources.length} articles`,
+            );
+          }
+
+          const ttlMs = finalized ? STRICT_NEWS_FINALIZED_TTL_MS : STRICT_NEWS_PREMATCH_TTL_MS;
+          const payload = {
+            ok: true,
+            status: 'ok',
+            provider: providerName,
+            fallbackFrom: priorFailedProvider,
+            providerNotes,
+            articlesCount: sources.length,
+            sources,
+            llmContext,
+            attempts,
+            cached: false,
+            cacheHit: false,
+            matchDateCat,
+            latencyMs: Date.now() - startedAt,
+            reason: null,
+          };
+
+          if (!_providersMap) {
+            searchCache.set(cacheKey, payload, ttlMs);
+            if (fixtureKey) {
+              setProviderLookupCache({
+                sourceType: 'webNews',
+                fixtureKey,
+                matchDateCat,
+                provider: providerName,
+                statusTag: finalized ? 'finalized' : 'prematch',
+                payload,
+                ttlMs,
+              });
+            }
+          }
+          return payload;
+        }
+
+        attempts.push({
+          provider: providerName,
+          attempt: attemptIdx + 1,
+          ok: false,
+          latencyMs: latency,
+          resultCount: 0,
+          error: `${providerName} returned 0 articles`,
+        });
+      } catch (err) {
+        const isTimeout = err?.name === 'AbortError' || /timeout|timed out|abort/i.test(String(err?.message || ''));
+        if (isTimeout) anyTimedOut = true;
+        const msg = isTimeout
+          ? `Timed out after ${effectiveTimeoutMs}ms`
+          : err instanceof Error
+            ? err.message
+            : 'Web news search error';
+        const inferredStatus =
+          typeof err?.httpStatus === 'number'
+            ? err.httpStatus
+            : typeof err?.status === 'number'
+              ? err.status
+              : /\b432\b/.test(msg)
+                ? 432
+                : /\b429\b/.test(msg)
+                  ? 429
+                  : /\b401\b/.test(msg)
+                    ? 401
+                    : /\b402\b/.test(msg)
+                      ? 402
+                      : /\b403\b/.test(msg)
+                        ? 403
+                        : null;
+
+        if (!_providersMap) {
+          recordProviderFailure(providerName, msg, inferredStatus);
+        }
+        attempts.push({
+          provider: providerName,
+          attempt: attemptIdx + 1,
+          ok: false,
+          timedOut: isTimeout,
+          httpStatus: inferredStatus,
+          latencyMs: Date.now() - t0,
+          resultCount: 0,
+          error: msg,
+        });
+
+        // Treat 432 (usage limit), 429 (rate limit), 400/401/402/403, and RESOURCE_EXHAUSTED as non-retryable
+        const isNonRetryableError =
+          inferredStatus === 400 ||
+          inferredStatus === 401 ||
+          inferredStatus === 402 ||
+          inferredStatus === 403 ||
+          inferredStatus === 429 ||
+          inferredStatus === 432 ||
+          /resource_exhausted|usage limit|quota|rate limit|exceeded|unauthorized/i.test(msg);
+
+        if (isNonRetryableError) {
+          priorFailedProvider = priorFailedProvider || providerName;
+          providerNotes.push(`${providerName} (${inferredStatus || 'quota/auth'})`);
+          const nextProviders = configured.slice(configured.indexOf(providerName) + 1);
+          if (nextProviders.length > 0) {
+            logger.info(
+              `Web News provider "${providerName}" unavailable (status ${inferredStatus || 'quota/auth'}); switching immediately to ${nextProviders.join(', ')}`,
+            );
+          }
+          break;
+        }
+      }
+    }
+    if (!priorFailedProvider) {
+      priorFailedProvider = providerName;
+    }
+  }
+
+  const summaryErrors = attempts
+    .map((a) => `${a.provider}#${a.attempt}: ${a.error || '0 articles'}`)
+    .join('; ');
+
+  return {
+    ok: false,
+    status: anyTimedOut ? 'timeout' : 'failed',
+    provider: baseConfigured.join('+'),
+    providerNotes,
+    articlesCount: 0,
+    sources: [],
+    llmContext: '',
+    attempts,
+    cached: false,
+    cacheHit: false,
+    matchDateCat,
+    latencyMs: Date.now() - startedAt,
+    reason: summaryErrors || 'Web news providers returned 0 articles',
+  };
+}
+
+/**
+ * Health diagnostic helper for `GET /api/health/checks` verifying live Web News connectivity
+ * across API providers (`tavily`, `serper`) and live failover feeds (`google_news_rss`, `duckduckgo`, `gemini_grounding`).
+ */
+export async function checkWebNewsProvidersHealth({ probe = true, timeoutMs = 4500 } = {}) {
+  const startedAt = Date.now();
+  const tavilyConfigured = searchProviders.tavily.isConfigured();
+  const serperConfigured = searchProviders.serper.isConfigured();
+
+  if (!probe) {
+    const activeNames = [
+      tavilyConfigured ? 'tavily' : null,
+      serperConfigured ? 'serper' : null,
+      'google_news_rss',
+      'duckduckgo',
+      searchProviders.gemini_grounding.isConfigured() ? 'gemini_grounding' : null,
+    ].filter(Boolean);
+    return {
+      ok: true,
+      status: 'configured',
+      symbol: '✅',
+      tavilyConfigured,
+      serperConfigured,
+      providers: activeNames,
+      latencyMs: Date.now() - startedAt,
+      reason: `Configured web news sources: ${activeNames.join(', ')}`,
+    };
+  }
+
+  const probeRes = await searchStrictWebNews('football premier league team news', {
+    timeoutMs,
+    retryCount: 0,
+    maxResults: 2,
+    topic: 'news',
+    timeRange: 'week',
+    bypassCache: true,
+  });
+
+  const failoverDetail = probeRes.fallbackFrom ? ` (failover from ${probeRes.fallbackFrom})` : '';
+
+  return {
+    ok: probeRes.ok,
+    status: probeRes.status,
+    symbol: probeRes.ok ? '✅' : '❌',
+    tavilyConfigured,
+    serperConfigured,
+    activeProvider: probeRes.provider,
+    fallbackFrom: probeRes.fallbackFrom || null,
+    articlesCount: probeRes.articlesCount,
+    latencyMs: probeRes.latencyMs,
+    reason: probeRes.ok
+      ? `${probeRes.provider} live${failoverDetail} (${probeRes.articlesCount} sample articles in ${probeRes.latencyMs}ms)`
+      : probeRes.reason,
+  };
+}
+
 export function getSearchServiceStatus() {
   const searxConfigured = searchProviders.searxng.isConfigured();
   const buildProviderStatus = (name, configured, tier) => {
     const st = getProviderState(name);
-    const inCooldown = isProviderInCooldown(name);
+    const cd = getProviderCooldownInfo(name);
+    const inCooldown = Boolean(cd && cd.coolingDown) || isProviderInCooldown(name);
+    const remainingMs = cd?.remainingMs ?? (st.cooldownUntil > Date.now() ? st.cooldownUntil - Date.now() : 0);
     return {
       name,
       configured,
       tier,
       healthy: configured ? !inCooldown : false,
-      cooldownRemainingMs: inCooldown ? Math.max(0, st.cooldownUntil - Date.now()) : 0,
-      consecutiveFailures: st.consecutiveFailures,
-      lastError: st.lastError,
+      cooldownRemainingMs: inCooldown ? Math.max(0, remainingMs) : 0,
+      consecutiveFailures: cd?.consecutiveFailures ?? st.consecutiveFailures,
+      lastError: cd?.reason || st.lastError,
     };
   };
 
   return {
-    activeProvider: 'duckduckgo (free primary)',
+    activeProvider: 'duckduckgo + google_news_rss (free primary)',
     fallbackChain: [
       'duckduckgo',
+      'google_news_rss',
       ...(searxConfigured ? ['searxng'] : []),
       'tavily',
       'serper',
-      'brave',
     ],
     providers: [
       buildProviderStatus('duckduckgo', true, 'Free / Unlimited'),
+      buildProviderStatus('google_news_rss', true, 'Free Live News RSS'),
       buildProviderStatus('searxng', searxConfigured, 'Self-Hosted (SEARXNG_URL)'),
       buildProviderStatus('tavily', searchProviders.tavily.isConfigured(), 'Free Tier API'),
       buildProviderStatus('serper', searchProviders.serper.isConfigured(), '2,500 free queries'),
-      buildProviderStatus('brave', searchProviders.brave.isConfigured(), '2,000 free queries'),
     ],
     footballDomains: FOOTBALL_HIGH_SIGNAL_DOMAINS,
     cache: searchCache.getStats(),
     articleCache: articleCache.getStats(),
+    sqliteLookupCache: getProviderLookupCacheStats(),
+    activeCooldowns: listProviderCooldowns(),
     timeoutMs: DEFAULT_TIMEOUT_MS,
   };
 }

@@ -1,0 +1,212 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened helper primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'preferredTheme', 'preferredPreset', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'preferredTheme', 'preferredPreset', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120))
+        && data.preferredTheme is string
+        && data.preferredTheme.size() <= 10
+        && data.preferredTheme in ['light', 'dark']
+        && data.preferredPreset is string
+        && data.preferredPreset.size() <= 20
+        && data.preferredPreset in ['all', 'academic', 'news', 'code', 'stats']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: SavedPredictionDoc
+    function isValidSavedPrediction(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'matchTitle', 'competition', 'kickoff', 'bestPick',
+          'confidence', 'decision', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'matchTitle', 'competition', 'kickoff', 'bestPick',
+          'confidence', 'decision', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.matchTitle is string && data.matchTitle.size() >= 3 && data.matchTitle.size() <= 160
+        && data.competition is string && data.competition.size() >= 2 && data.competition.size() <= 100
+        && data.kickoff is string && data.kickoff.size() >= 1 && data.kickoff.size() <= 80
+        && data.bestPick is string && data.bestPick.size() >= 1 && data.bestPick.size() <= 140
+        && data.confidence is string && data.confidence.size() >= 1 && data.confidence.size() <= 40
+        && data.decision is string && data.decision.size() <= 24
+        && data.decision in ['STRONG PICK', 'LEAN', 'NO PICK']
+        && data.status is string && data.status.size() <= 16
+        && data.status in ['active', 'archived']
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ResearchBookmarkDoc
+    function isValidResearchBookmark(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'queryText', 'decisionState', 'confidenceScore',
+          'sourceCount', 'outcomeStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'queryText', 'decisionState', 'confidenceScore',
+          'sourceCount', 'outcomeStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.queryText is string && data.queryText.size() >= 2 && data.queryText.size() <= 300
+        && data.decisionState is string && data.decisionState.size() <= 60
+        && data.decisionState in [
+          'HIGH CONFIDENCE / STRONG PICK',
+          'MODERATE / LEAN',
+          'INSUFFICIENT EVIDENCE / NO PICK'
+        ]
+        && data.confidenceScore is number
+        && data.confidenceScore >= 0 && data.confidenceScore <= 100
+        && data.sourceCount is number
+        && data.sourceCount >= 0 && data.sourceCount <= 100
+        && data.outcomeStatus is string && data.outcomeStatus.size() <= 20
+        && data.outcomeStatus in ['pending', 'accurate', 'inaccurate']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && isValidId(userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'preferredTheme', 'preferredPreset', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      match /savedPredictions/{predictionId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(predictionId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(predictionId)
+          && isValidSavedPrediction(incoming(), userId)
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidSavedPrediction(incoming(), userId)
+          && isValidId(userId)
+          && isValidId(predictionId)
+          && existing().status != 'archived'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+            || (
+              incoming().status == 'archived'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(predictionId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      match /researchBookmarks/{bookmarkId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && isValidResearchBookmark(incoming(), userId)
+          && incoming().outcomeStatus == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidResearchBookmark(incoming(), userId)
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && existing().outcomeStatus == 'pending'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().outcomeStatus in ['accurate', 'inaccurate']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['outcomeStatus', 'updatedAt'])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}

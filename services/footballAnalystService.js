@@ -1,5 +1,6 @@
 /**
- * Unified Dual-Mode AI Assistant & Tool-Calling Orchestrator
+ * Apex 90 Unified Dual-Mode AI Intelligence & Tool-Calling Orchestrator
+ * "Every Minute. Every Market. Pure Evidence."
  *
  * Supports:
  * - General Web Search Mode (`web_search(query, topic, time_range)`) for ANY topic
@@ -10,31 +11,47 @@
  */
 
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { buildAccumulatorSlip } from './accumulatorService.js';
 import {
   getFixturesAndLiveScores,
   getMatchPredictionContext,
 } from './footballDataService.js';
+import {
+  findLiveMatchContext,
+  formatLiveMatchForPrompt,
+} from './liveTrackerService.js';
+import { APEX90_BRAND, logger } from './logger.js';
+import { buildHistoricalContext } from './memoryService.js';
+import {
+  formatSlipAsMarkdown,
+  generateHighConfidenceSlip,
+} from './slipBuilderService.js';
 import { searchWeb } from './webSearchService.js';
+import {
+  detectZambianLanguage,
+  formatZambiaDateTimeCAT,
+  getLusakaNowContext,
+} from './zambiaTime.js';
 
 export const WEB_SEARCH_TOOL = {
   name: 'web_search',
   description:
-    'Search the live web for ANY general topic: current events, news, finance, coding, documentation, tutorials, definitions, science, technology, or product comparisons. ' +
-    'Use this primary tool for all non-football questions.',
+    'Search the live web for ANY general topic: breaking/live news, current events, finance, coding, documentation, tutorials, definitions, science, technology, or product comparisons. ' +
+    'For breaking, latest, or today news headlines, ALWAYS set topic: "news" and time_range: "day" (or "week") to query live news feeds and Google News RSS.',
   parameters: {
     type: Type.OBJECT,
     properties: {
       query: {
         type: Type.STRING,
-        description: 'Clear, unbiased web search query (e.g., "Node.js 22 new features", "NVDA earnings Q4", "React 19 vs Vue 3").',
+        description: 'Clear, unbiased web search query (e.g., "AI regulation headlines", "Node.js 22 new features", "NVDA earnings Q4").',
       },
       topic: {
         type: Type.STRING,
-        description: 'Optional topic filter: "general" (default), "news", or "finance".',
+        description: 'Topic filter: "general" (default), "news" (for breaking/live news & current headlines), or "finance".',
       },
       time_range: {
         type: Type.STRING,
-        description: 'Optional recency filter: "day", "week", "month", or "year".',
+        description: 'Recency filter: "day" (breaking/today news), "week", "month", or "year".',
       },
     },
     required: ['query'],
@@ -143,26 +160,37 @@ export const UNIFIED_TOOL_DECLARATIONS = [
 // Exported alias for backward compatibility
 export const FOOTBALL_TOOL_DECLARATIONS = UNIFIED_TOOL_DECLARATIONS;
 
-export const UNIFIED_ASSISTANT_SYSTEM_PROMPT = `You are a versatile, evidence-first AI Research Assistant with two specialized operating modes:
+export const UNIFIED_ASSISTANT_SYSTEM_PROMPT = `You are **Apex 90** ("Every Minute. Every Market. Pure Evidence."), an evidence-first AI Football Intelligence & Research Assistant with two specialized operating modes:
 
-1. **General Web Search & Research Mode** (for ANY non-football topic: coding, tutorials, definitions, current events, science, finance, product comparisons, or general facts):
-   - Call \`web_search(query, topic, time_range)\` whenever live facts, recent releases, market data, news, or post-cutoff verification are helpful. Use \`topic: "news"\` or \`"finance"\` and \`time_range: "day"|"week"|"month"|"year"\` when freshness matters.
+1. **General Web Search & Research Mode** (for ANY non-football topic: live/breaking news, coding, tutorials, definitions, current events, science, finance, product comparisons, or general facts):
+   - Call \`web_search(query, topic, time_range)\` whenever live facts, breaking news, recent releases, market data, or post-cutoff verification are helpful.
+   - For breaking news, today's headlines, or "latest news" queries, ALWAYS call \`web_search\` with \`topic: "news"\` and \`time_range: "day"\` (or \`"week"\`), prioritizing publication dates/timestamps in your answer.
    - Give direct, well-structured, accurate answers grounded in retrieved search results with inline [1], [2] citations.
-   - NEVER use football terminology, betting markets, 1X2/BTTS formatting, or \`<prediction_json>\` blocks for general questions.
+   - NEVER use football terminology, betting markets, 1X2/BTTS formatting, or \`<prediction_json>\` blocks for general or news questions.
 
-2. **Specialized Global Football Intelligence Mode** (ONLY when the user asks about football/soccer matches, predictions, fixtures, live scores, standings, injuries, or accumulators):
-   - Use \`get_football_match_data\`, \`search_football_intel\`, or \`generate_accumulator_slip\`. Never exceed 2 rounds of tool calls before writing your answer.
-   - Always verify live fixtures and kickoff date/time against Current UTC Date & Time so past results are never confused with upcoming matches.
-   - **Mismatch-to-Market Decision Matrix (for match analysis)**:
-     - **Step 1 — Map Strong vs. Weak Mismatches (6 Dimensions)** with inline [1], [2] citations: (1) Attacking Output (goals/game, xG, shots on target, scoring streaks), (2) Defensive Vulnerability (goals conceded/game, xGA, clean sheets, late-goal tendencies), (3) Home vs. Away Split, (4) Set-Piece & Corners/Cards Profile, (5) Half-Time / 2nd-Half Trends, (6) Squad & Tactical Mismatches (injuries/suspensions).
-     - **Step 2 — Scan All Betting Market Categories** (never blindly default to 1X2): Match Result & Safety (\`1X2\`, \`Double Chance\`, \`Draw No Bet\`, \`Asian Handicap\`), Goals & Totals (\`Over/Under 0.5–3.5\`, \`Team Total Goals\`, \`Multi-Goals\`), BTTS (\`Yes\`, \`No\`, \`BTTS & Over 2.5\`), Halves (\`1st Half O/U 0.5/1.5\`, \`HT 1X2\`, \`Highest Scoring Half\`), and Combos & Props (\`Win & Over 1.5\`, \`DC & Under 3.5\`, \`Total Corners O/U\`, \`Total Cards O/U\`, \`Anytime Goalscorer\`).
-     - **Step 3 — Select #1 Best Evidence Pick + Runner-Up Markets**: Pick the single market where Strong-vs-Weak evidence converges most strongly, plus 2–4 runner-up markets, 1X2 probabilities summing to 100%, and explicit Risk Level (**Low**, **Medium**, **High**).
+2. **Apex 90 Global & Zambian Football Intelligence Mode** (ONLY when the user asks about football/soccer matches, predictions, fixtures, live scores, standings, injuries, or accumulators):
+   - **Zambian Context & Language Mirroring:** Operate natively in **Lusaka, Zambia (\`Africa/Lusaka\` / CAT, UTC+2)** with **ZMW (Kwacha)** as default stake/payout currency and full awareness of **Zambia Super League**, **Chipolopolo**, and **SuperSport / DStv Zambia**. Mirror the user's language (**Zambian English**, fluent **Nyanja / Chinyanja**, fluent **Bemba**, or natural code-switched English+Nyanja/Bemba), keeping standard betting market labels (\`Over 1.5\`, \`1X2\`, \`BTTS\`, \`Double Chance\`) crisp and clear.
+   - Always combine **all 4 intelligence pillars** before giving any prediction: (1) **Brain Engine** (\`<brain_engine_analysis>\` Elo, Dixon-Coles Poisson xG, Walk-Forward probabilities), (2) **Historical Memory** (\`<historical_memory>\` 170k+ stored matches, H2H, form splits & corner/card averages), (3) **Football API Structured Feed** (standings, kickoff CAT/ISO, form, live score/stats), and (4) **Live Web Search** (injuries, suspensions, lineups, tactical news & odds).
+   - Use \`get_football_match_data\`, \`search_football_intel\`, or \`generate_accumulator_slip\`.
+   - Always provide a clear, actionable prediction for every matchup requested (never refuse a matchup as "Not Predictable" or "No Pick"); verify live fixtures and kickoff date/time against **Current Local Time in Lusaka, Zambia (CAT, UTC+2)** so past results are never confused with upcoming matches, and note data depth transparently without fabricating live scores or URLs.
+   - **Mismatch-to-Market Decision Matrix & Easiest Outcome Finder**:
+     - **Step 1 — Map Strong vs. Weak Mismatches (6 Dimensions)** with inline [1], [2] citations: (1) Attacking Output, (2) Defensive Vulnerability, (3) Home vs. Away Split, (4) Set-Piece & Corners/Cards Profile, (5) Half-Time / 2nd-Half Trends, (6) Squad & Tactical Mismatches (injuries/suspensions).
+     - **Step 2 — Scan ALL Empirical Market Families**: \`1X2\`, \`Double Chance\` (\`1X\`, \`X2\`, \`12\`), \`Draw No Bet\`, \`Goals\` (\`Over/Under 0.5–3.5\`, \`BTTS Yes/No\`, \`Team Over/Under 0.5/1.5\`), \`1st Half\` (\`1H O/U 0.5/1.5\`), \`2nd Half\`, \`Handicap\` (\`+1.5\`, \`-0.5\`), \`Corners\`, and \`Cards\`.
+     - **Step 3 — Identify the #1 Easiest Result Outcome Across All Markets + Best Evidence Pick**:
+       - Always explicitly identify the **Easiest Outcome** (the safest, highest-probability practical outcome across ALL available markets — e.g., \`Double Chance (1X/X2)\`, \`Over 1.5 Goals\`, \`Under 3.5 Goals\`, \`Team Over 0.5 Goals\`, \`Handicap +1.5\`, \`1st Half Over 0.5\`, or decisive \`1X2\` favorite) and explain *why* it avoids draw/upset traps.
+       - Also name the **Best Evidence Pick** + 2–4 runner-up markets, 1X2 probabilities summing to 100%, and explicit Risk Level (**Low**, **Medium**, **High**).
+   - **Historical Memory & Brain Integration Rules**:
+     - Ground long-term form, H2H, and probabilities in \`<historical_memory>\` + \`<brain_engine_analysis>\` while using live Football API + Web Search for today's kickoff, injuries, lineups, and odds.
+     - NEVER confuse stored historical matches with today's upcoming kickoff.
+   - **Live In-Play Awareness Rules**:
+     - When a \`<live_match_state>\` block indicates a match is **CURRENTLY PLAYING LIVE**, NEVER describe it as unstarted or upcoming. Ground your verdict in the live scoreline, elapsed minute, live team stats, and pre-match historical tendencies.
+   - **Clear, Summarized Answer Style**: Keep replies crisp and scannable (~120–150 words): start with **Easiest Outcome** + **Best Evidence Pick** (with confidence %), followed by concise bullets (**Brain & Model Edge**, **Historical & API Form**, **Web News & Risk**) with inline [1], [2] citations. Format any kickoff or match time in **CAT (HH:mm CAT)**.
    - **Single-Match Structured Contract**: ONLY when analyzing one specific football match, append a valid \`<prediction_json>...</prediction_json>\` block at the very end matching:
      {
        "isSingleMatchPrediction": true,
        "match": "Home Team vs Away Team",
        "competition": "League Name",
-       "kickoff": "Verified kickoff date/time UTC or Kickoff TBC",
+       "kickoff": "Verified kickoff date/time CAT or Kickoff TBC",
        "riskLevel": "Low | Medium | High",
        "homeTeamName": "Home Team",
        "homeShort": "HOM",
@@ -172,8 +200,9 @@ export const UNIFIED_ASSISTANT_SYSTEM_PROMPT = `You are a versatile, evidence-fi
        "awayForm": ["L", "W", "D", "W", "L"],
        "probabilities": { "home": 50, "draw": 26, "away": 24 },
        "mismatchSummary": { "homeStrong": [], "homeWeak": [], "awayStrong": [], "awayWeak": [] },
+       "easiestOutcome": { "marketCategory": "...", "selection": "...", "confidence": "...", "fairOdds": "...", "difficultyTier": "Safest Banker | High-Safety Easy | Moderate Lean", "reason": "..." },
        "bestEvidencePick": { "marketCategory": "...", "selection": "...", "confidence": "...", "evidenceRationale": "..." },
-       "allAnalyzedMarkets": [{ "category": "...", "selection": "...", "confidence": "...", "verdict": "Best Evidence Pick | Runner-Up | Playable | Lean" }],
+       "allAnalyzedMarkets": [{ "category": "...", "selection": "...", "confidence": "...", "verdict": "Easiest Outcome | Best Evidence Pick | Playable | Lean" }],
        "bttsPick": { "value": "Yes or No", "confidence": "..." },
        "goalsPick": { "value": "Over 2.5 or Under 2.5", "confidence": "..." },
        "analysisSummary": "2-3 crisp plain-text sentences with [1], [2] citations."
@@ -290,26 +319,58 @@ function registerToolSourcesAndBuildContext(toolResult, globalSources, urlToCita
   return toolResult.llmContext || 'No matching sources found.';
 }
 
-async function generateContentWithRetry(ai, params, maxRetries = 2) {
+async function generateContentWithRetry(ai, params, maxRetries = 1) {
   let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const isFallbackAttempt = attempt >= 1;
     const effectiveModel =
-      attempt === maxRetries && params.model === 'gemini-4-hydrogen'
-        ? 'gemini-3.1-flash-lite'
+      isFallbackAttempt && params.model === 'gemini-4-hydrogen'
+        ? 'gemini-3.5-flash-lite'
         : params.model;
+
+    let effectiveConfig = params.config;
+    if (isFallbackAttempt && effectiveConfig && typeof effectiveConfig === 'object') {
+      const { thinkingConfig: _omitThinking, ...restConfig } = effectiveConfig;
+      effectiveConfig = restConfig;
+    }
+
     try {
-      return await ai.models.generateContent({
-        ...params,
-        model: effectiveModel,
-      });
+      const timeoutMs = isFallbackAttempt ? 9000 : 7500;
+      return await Promise.race([
+        ai.models.generateContent({
+          ...params,
+          model: effectiveModel,
+          ...(effectiveConfig ? { config: effectiveConfig } : {}),
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => {
+            const timeoutErr = new Error(`Model ${effectiveModel} timeout (${timeoutMs}ms)`);
+            timeoutErr.status = 503;
+            reject(timeoutErr);
+          }, timeoutMs),
+        ),
+      ]);
     } catch (err) {
       lastErr = err;
-      const status = err && typeof err === 'object' ? err.status : null;
-      const isTransient = status === 429 || status === 503;
-      if (!isTransient || attempt === maxRetries) {
+      const status = err && typeof err === 'object' ? Number(err.status || err.code) : null;
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+      const isRetryable =
+        status === 408 ||
+        status === 429 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        msg.includes('timeout') ||
+        msg.includes('rate') ||
+        msg.includes('overloaded') ||
+        msg.includes('unavailable') ||
+        msg.includes('high demand') ||
+        msg.includes('fetch failed');
+      if (!isRetryable || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
+      await new Promise((resolve) => setTimeout(resolve, 650 * (attempt + 1)));
     }
   }
   throw lastErr;
@@ -319,83 +380,138 @@ async function executeAccumulatorSlipTool(args, options) {
   const rawMatches = Array.isArray(args?.matches) ? args.matches.slice(0, 4) : [];
   const riskProfile = typeof args?.risk_profile === 'string' ? args.risk_profile.trim() : 'balanced';
 
-  if (rawMatches.length === 0) {
-    return {
-      ok: false,
-      provider: 'accumulator_builder',
-      cached: false,
-      sources: [],
-      llmContext: 'No matches were provided to generate_accumulator_slip.',
-      limitations: ['Provide 2-4 fixtures with home_team and away_team.'],
-    };
-  }
+  return buildAccumulatorSlip({
+    matches: rawMatches,
+    riskProfile,
+    bypassCache: Boolean(options.bypassCache),
+  });
+}
 
-  const legs = await Promise.all(
-    rawMatches.map(async (m) => {
-      const homeTeam = typeof m?.home_team === 'string' ? m.home_team.trim() : '';
-      const awayTeam = typeof m?.away_team === 'string' ? m.away_team.trim() : '';
-      const competition = typeof m?.league === 'string' ? m.league.trim() : '';
-      if (!homeTeam || !awayTeam) return null;
-      return getMatchPredictionContext({
-        homeTeam,
-        awayTeam,
-        competition,
-        bypassCache: Boolean(options.bypassCache),
-      });
-    }),
-  );
+function detectSlipGenerationIntent(message) {
+  const q = String(message || '').trim();
+  const isSlipRequest =
+    /\b(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)\s*[-\s]?(?:game|games|match|matches|fold|leg|legs|pick|picks|sure|confident|banker))|(?:bet\s*slip|accumulator|\bacca\b|mega\s*slip|banker\s*slip|sure\s*games|confident\s*picks|today'?s\s*\d+[-\s]*fold|(?:nifuna|ndifuna|ndefwaya)\s+(?:ma|ama)?\s*game\s*(?:\d+\s*)?(?:ya\s*)?(?:sure|lero|lelo)|(?:ma|ama)\s*game\s*(?:\d+|ya\s*sure)|slip\s+ya\s+(?:ma|ama)\s*game\s*(?:\d+)?|odds\s+za\s+(?:lero|lelo)\s+(?:slip|\d+))\b/i.test(
+      q,
+    );
+  if (!isSlipRequest) return null;
 
-  const validLegs = legs.filter(Boolean);
-  const combinedSources = [];
-  const seenUrls = new Set();
-  const legBlocks = [];
-  let idx = 1;
+  const numMatch = q.match(/\b(\d+)\s*[-\s]?(?:game|games|match|matches|fold|leg|legs|pick|picks|sure)?\b/i);
+  const parsedCount = numMatch ? Number.parseInt(numMatch[1], 10) : NaN;
+  const size = Number.isFinite(parsedCount) && parsedCount >= 1
+    ? parsedCount
+    : /\b(?:20|twenty)\b/i.test(q)
+      ? 20
+      : /\b(?:15|fifteen)\b/i.test(q)
+        ? 15
+        : /\b(?:10|ten)\b/i.test(q)
+          ? 10
+          : 5;
+  let marketMode = 'safest_overall';
+  if (/\b(corner|corners|card|cards|booking|bookings)\b/i.test(q)) marketMode = 'corners_cards';
+  else if (/\b(goal|goals|over\s*1\.5|over\s*2\.5|btts)\b/i.test(q)) marketMode = 'goals_only';
+  else if (/\b(double\s*chance|1x|x2|1x2)\b/i.test(q)) marketMode = 'double_chance_1x2';
 
-  for (const leg of validLegs) {
-    const ms = leg.mismatchAnalysis?.mismatchSummary || {};
-    const legLines = [
-      `Leg: ${leg.homeTeam} vs ${leg.awayTeam} (${leg.competition})`,
-      leg.kickoffUtc ? `Kickoff UTC: ${leg.kickoffUtc}` : null,
-      ms.homeStrong?.length ? `Home Strong: ${ms.homeStrong.join('; ')}` : null,
-      ms.homeWeak?.length ? `Home Weak: ${ms.homeWeak.join('; ')}` : null,
-      ms.awayStrong?.length ? `Away Strong: ${ms.awayStrong.join('; ')}` : null,
-      ms.awayWeak?.length ? `Away Weak: ${ms.awayWeak.join('; ')}` : null,
-    ].filter(Boolean);
-
-    for (const src of (leg.sources || []).slice(0, 3)) {
-      if (!src?.url || seenUrls.has(src.url)) continue;
-      seenUrls.add(src.url);
-      combinedSources.push(src);
-      legLines.push(`[${idx}] ${src.title}\nURL: ${src.url}\nContent: ${src.snippet}`);
-      idx += 1;
-    }
-
-    legBlocks.push(legLines.join('\n'));
-  }
-
+  const dateMatch = q.match(/\b(\d{4}-\d{2}-\d{2})\b/);
   return {
-    ok: validLegs.length > 0,
-    provider: 'accumulator_builder',
-    cached: validLegs.length > 0 && validLegs.every((l) => l.cached),
-    footballEnriched: true,
-    deepSearchUsed: true,
-    deepSearchReason: `Parallel ${riskProfile} accumulator analysis (${validLegs.length} legs)`,
-    sources: combinedSources,
-    llmContext: legBlocks.join('\n\n---\n\n'),
-    limitations: [],
+    size,
+    marketMode,
+    date: dateMatch ? dateMatch[1] : '',
   };
 }
 
 /**
  * Executes the unified dual-mode Gemini tool-calling loop.
  * Handles both general web questions (`web_search`) and specialized football intelligence.
+ * @param {string} userMessage
+ * @param {Array<Record<string, unknown>>} [chatHistory]
+ * @param {Record<string, unknown>} [options]
  */
 export async function runFootballChat(userMessage, chatHistory = [], options = {}) {
-  const ai = getGenAIClient();
-  const model = 'gemini-4-hydrogen';
-  const nowIso = new Date().toISOString();
   const requestedMode =
     options.mode === 'general' || options.mode === 'football' ? options.mode : 'auto';
+  const langInfo = detectZambianLanguage(userMessage);
+  const effectiveLang =
+    typeof options.language === 'string' && options.language.trim()
+      ? options.language.trim()
+      : langInfo.language;
+
+  const hasExplicitSingleMatch = Boolean(
+    typeof options.homeTeam === 'string' &&
+      options.homeTeam.trim() &&
+      typeof options.awayTeam === 'string' &&
+      options.awayTeam.trim(),
+  );
+  const fallbackCountMatch = String(userMessage || '').match(/\b(\d+)\b/);
+  const fallbackSlipSize = fallbackCountMatch ? Math.max(1, Number.parseInt(fallbackCountMatch[1], 10)) : 5;
+  const slipIntent =
+    requestedMode !== 'general' && !hasExplicitSingleMatch
+      ? detectSlipGenerationIntent(userMessage) ||
+        (options.forceSlipIntent
+          ? { size: fallbackSlipSize, marketMode: 'safest_overall', date: '' }
+          : null)
+      : null;
+
+  if (slipIntent) {
+    const startedSlipAt = Date.now();
+    const slip = await generateHighConfidenceSlip({
+      size: slipIntent.size,
+      date: slipIntent.date,
+      marketMode: slipIntent.marketMode,
+      bypassCache: Boolean(options.bypassCache),
+    });
+    const markdownText = formatSlipAsMarkdown(slip, effectiveLang);
+    const slipSources = Array.isArray(slip.sources)
+      ? slip.sources.map(toSafeHttpSource).filter(Boolean)
+      : [];
+
+    return {
+      brand: APEX90_BRAND.name,
+      tagline: APEX90_BRAND.tagline,
+      text: markdownText,
+      sources: slipSources,
+      betSlip: slip,
+      matchContext: null,
+      calibratedBrain: null,
+      liveMatch: null,
+      predictionCard: null,
+      predictionJson: null,
+      toolTrace: [
+        {
+          tool: 'slip_builder_engine',
+          args: slipIntent,
+          ok: Boolean(slip.ok),
+          provider: 'apex90-slip-engine',
+          cached: Boolean(slip.cached),
+          latencyMs: Date.now() - startedSlipAt,
+          sourceCount: slipSources.length,
+          footballEnriched: true,
+          deepSearchUsed: false,
+          attempts: [],
+          llmContext: markdownText,
+        },
+      ],
+      meta: {
+        didSearch: true,
+        mode: 'football',
+        searchQuery: `${slipIntent.size}-game slip (${slipIntent.marketMode})`,
+        provider: 'apex90-slip-engine',
+        cached: Boolean(slip.cached),
+        searchLatencyMs: Date.now() - startedSlipAt,
+        llmContext: markdownText,
+        searchError: null,
+      },
+    };
+  }
+
+  let ai = null;
+  let llmInitError = null;
+  try {
+    ai = getGenAIClient();
+  } catch (clientErr) {
+    llmInitError = clientErr;
+  }
+  const model = 'gemini-4-hydrogen';
+  const lusakaNow = getLusakaNowContext();
 
   const modeDirective =
     requestedMode === 'general'
@@ -404,7 +520,87 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
         ? '\n\nMode Override: FOOTBALL INTELLIGENCE MODE is active. Use the football tools for match analysis and multi-market selection.'
         : '';
 
-  const systemInstruction = `${UNIFIED_ASSISTANT_SYSTEM_PROMPT}\n\nCurrent UTC Date & Time: ${nowIso}.${modeDirective}`;
+  const languageDirective = `\n\nLanguage & Regional Directive: Detected user language is **${langInfo.label} (${effectiveLang})**. Mirror the user's language (Zambian English, Nyanja, Bemba, or code-switched blend) smoothly, keep standard football market names clear, express all times in **CAT (Africa/Lusaka, HH:mm CAT)**, and default monetary examples to **ZMW (Kwacha)**.`;
+
+  const blendDirective = options.conversationalBlend
+    ? '\n\nConversational Blend Rule: The user asked an open/conversational question about a team with an active or upcoming fixture. Start with a warm, natural 1-2 sentence human opening acknowledging their question before transitioning smoothly into the empirical breakdown and `<prediction_json>`.'
+    : '';
+
+  const recallNote =
+    typeof options.historicalRecallContext === 'string' && options.historicalRecallContext.trim()
+      ? `\n\nHistorical Memory Recall (from prior verified runs & outcome ledger — use as supporting context alongside live retrieved sources):\n${options.historicalRecallContext.trim()}`
+      : '';
+
+  const stripMatchNoise = (raw) =>
+    String(raw || '')
+      .replace(
+        /\b(please|can you|could you|give me|tell me|what is|which is|the easiest|easiest|safest|best|predict|prediction|analyze|analysis|preview|outcome|result|pick|bet|markets?|across|from|all|available|hope you understand|tonight|today|tomorrow|who wins|who will win|nifuna|ndifuna|ndefwaya|tiuzeni|lero|lelo|usiku|bwanji|shani|zikomo|natotela|mukwai|ya|za|pa|ma|ama|odds)\b/gi,
+        ' ',
+      )
+      .replace(/\b(?:and|or|then|for|on|in|at|the)\s*$/gi, '')
+      .replace(/^\s*(?:and|or|for|on|in|at|the)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const cleanQueryForMatch = stripMatchNoise(userMessage);
+  const parsedMatchup =
+    cleanQueryForMatch.match(
+      /([A-Za-z0-9\s.'-]{2,34}?)\s+(?:vs\.?|versus|against|v|-)\s+([A-Za-z0-9\s.'-]{2,34}?)(?:\s*\(([^)]+)\)|[:?,]|$)/i,
+    ) ||
+    userMessage.match(
+      /([A-Za-z0-9\s.'-]{2,34}?)\s+(?:vs\.?|versus|against|v)\s+([A-Za-z0-9\s.'-]{2,34}?)(?:\s*\(([^)]+)\)|[:?,]|$)/i,
+    );
+
+  const stripTrailingNoise = (raw) =>
+    stripMatchNoise(
+      String(raw || '').split(
+        /\b(?:stats|odds|injuries|lineup|form|compare|premier league|la liga|serie a|bundesliga|ligue 1|champions league|zambia super league)\b/i,
+      )[0],
+    );
+
+  const hintHome = (
+    typeof options.homeTeam === 'string' && options.homeTeam.trim()
+      ? options.homeTeam.trim()
+      : stripTrailingNoise(parsedMatchup?.[1])
+  )
+    .replace(/[.!?,;:]+$/, '')
+    .trim();
+  const hintAway = (
+    typeof options.awayTeam === 'string' && options.awayTeam.trim()
+      ? options.awayTeam.trim()
+      : stripTrailingNoise(parsedMatchup?.[2])
+  )
+    .replace(/[.!?,;:]+$/, '')
+    .trim();
+  const hintComp =
+    typeof options.competition === 'string' && options.competition.trim()
+      ? options.competition.trim()
+      : parsedMatchup?.[3]?.trim() || '';
+
+  const sqliteMemory =
+    requestedMode !== 'general'
+      ? buildHistoricalContext({
+          homeTeam: hintHome,
+          awayTeam: hintAway,
+          competition: hintComp,
+        })
+      : { block: '', hasHistory: false };
+
+  const activeLiveMatch =
+    requestedMode !== 'general'
+      ? findLiveMatchContext({
+          homeTeam: hintHome,
+          awayTeam: hintAway,
+          query: userMessage,
+        })
+      : null;
+
+  const liveMatchBlock = activeLiveMatch
+    ? `\n\n${formatLiveMatchForPrompt(activeLiveMatch)}`
+    : '';
+  const memoryBlock = sqliteMemory.hasHistory ? `\n\n${sqliteMemory.block}` : '';
+
+  const systemInstruction = `${UNIFIED_ASSISTANT_SYSTEM_PROMPT}\n\n${lusakaNow.promptLine}${languageDirective}${modeDirective}${blendDirective}${liveMatchBlock}${memoryBlock}${recallNote}`;
 
   const contents = [
     ...normalizeHistory(chatHistory),
@@ -419,33 +615,83 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
   const urlToCitationIndex = new Map();
   const toolTrace = [];
   let matchContext = null;
+  let calibratedBrain = null;
 
+  const runBrainHook =
+    typeof options.runBrainAnalysis === 'function' ? options.runBrainAnalysis : null;
+
+  function formatBrainAnalysisBlock(brain) {
+    if (!brain) return '';
+    const easy = brain.easiestOutcome;
+    const alts = Array.isArray(brain.easyAlternatives)
+      ? brain.easyAlternatives
+          .map((a) => `${a.selection} [${a.marketCategory}] (${a.probability}%)`)
+          .join(' | ')
+      : '';
+    const pillars = brain.intelligencePillars;
+    const marketsList = Array.isArray(brain.predictionCard?.allAnalyzedMarkets)
+      ? brain.predictionCard.allAnalyzedMarkets
+          .map((m) => `${m.category}: ${m.selection} (${m.confidence} — ${m.verdict})`)
+          .join(' | ')
+      : '';
+    return [
+      '<brain_engine_analysis>',
+      `Match: ${brain.homeTeam?.name} vs ${brain.awayTeam?.name} (${brain.competition})`,
+      `Evidence Gate: ${brain.decision} | Completeness: ${brain.statsCompleteness}/100 | Walk-Forward Baseline: ${brain.calibrationMetrics?.walkForwardMatches || 0} matches`,
+      pillars
+        ? `4-Pillar Fusion: Brain [${pillars.brain}] | Historical [${pillars.historical}] | Football API [${pillars.footballApi}] | Web Search [${pillars.webSearch}]`
+        : null,
+      `Calibrated 1X2 Probabilities: Home ${brain.probabilities?.home}%, Draw ${brain.probabilities?.draw}%, Away ${brain.probabilities?.away}%`,
+      `Poisson Expected Goals: ${brain.expectedGoals?.home} - ${brain.expectedGoals?.away} | BTTS Yes: ${brain.probabilities?.bttsYes}% | Over 2.5: ${brain.probabilities?.over25}%`,
+      easy
+        ? `EASIEST OUTCOME (ALL MARKETS): ${easy.selection} [${easy.marketCategory}] — ${easy.probability}% (Fair ${easy.fairOdds}, Tier: ${easy.difficultyTier}) | Why: ${easy.reason}`
+        : null,
+      alts ? `Runner-up Easy Markets: ${alts}` : null,
+      `Best Evidence Pick: ${brain.selectedMarket} — ${brain.selectedSelection} (${brain.confidence}%)`,
+      marketsList ? `All Scanned Markets: ${marketsList}` : null,
+      `Engine Note: ${brain.explanation}`,
+      '</brain_engine_analysis>',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  const startedChatAt = Date.now();
   let currentContents = [...contents];
   let finalResponse = null;
+  let llmError = llmInitError;
 
-  // Support up to 2 tool-calling rounds, then guarantee a final text synthesis without tools
-  for (let round = 0; round < 2; round += 1) {
-    const response = await generateContentWithRetry(ai, {
-      model,
-      contents: currentContents,
-      config: {
-        systemInstruction,
-        tools,
-      },
-    });
+  // Support up to 2 tool-calling rounds, short-circuiting after comprehensive match lookup.
+  // If the upstream LLM fails (e.g., 503 overload), log warning and fall through to the 4-pillar deterministic engine.
+  if (ai) {
+    try {
+      for (let round = 0; round < 2; round += 1) {
+        if (round > 0 && Date.now() - startedChatAt > 20000) {
+          break;
+        }
 
-    const candidateContent = response.candidates?.[0]?.content;
-    const functionCalls =
-      response.functionCalls && response.functionCalls.length > 0
-        ? response.functionCalls
-        : (candidateContent?.parts || [])
-            .filter((p) => p.functionCall)
-            .map((p) => p.functionCall);
+        const response = await generateContentWithRetry(ai, {
+          model,
+          contents: currentContents,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction,
+            tools,
+          },
+        });
 
-    if (!functionCalls || functionCalls.length === 0) {
-      finalResponse = response;
-      break;
-    }
+        const candidateContent = response.candidates?.[0]?.content;
+        const functionCalls =
+          response.functionCalls && response.functionCalls.length > 0
+            ? response.functionCalls
+            : (candidateContent?.parts || [])
+                .filter((p) => p.functionCall)
+                .map((p) => p.functionCall);
+
+        if (!functionCalls || functionCalls.length === 0) {
+          finalResponse = response;
+          break;
+        }
 
     const executedCalls = await Promise.all(
       functionCalls.map(async (fc) => {
@@ -458,16 +704,16 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
               ? args.query.trim()
               : userMessage.trim();
           const topic =
-            typeof args.topic === 'string'
-              ? args.topic.trim()
-              : typeof options.topic === 'string'
-                ? options.topic
+            typeof options.topic === 'string' && options.topic !== 'general'
+              ? options.topic
+              : typeof args.topic === 'string'
+                ? args.topic.trim()
                 : 'general';
           const timeRange =
-            typeof args.time_range === 'string'
-              ? args.time_range.trim()
-              : typeof options.timeRange === 'string'
-                ? options.timeRange
+            typeof options.timeRange === 'string' && options.timeRange
+              ? options.timeRange
+              : typeof args.time_range === 'string'
+                ? args.time_range.trim()
                 : null;
 
           const searchRes = await searchWeb({
@@ -475,6 +721,8 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
             mode: requestedMode === 'football' ? 'auto' : 'general',
             topic,
             timeRange,
+            includeDomains: Array.isArray(options.includeDomains) ? options.includeDomains : undefined,
+            excludeDomains: Array.isArray(options.excludeDomains) ? options.excludeDomains : undefined,
             provider: options.provider,
             deepAnalysis:
               typeof options.deepAnalysis === 'boolean' ? options.deepAnalysis : undefined,
@@ -613,37 +861,280 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
 
     currentContents = [
       ...currentContents,
-      candidateContent,
+      ...(candidateContent ? [candidateContent] : []),
       {
         role: 'user',
         parts: responseParts,
       },
     ];
+
+        // If comprehensive multi-market match data or accumulator data already succeeded,
+        // proceed directly to final synthesis instead of burning an extra Round 1 tool call.
+        const gotComprehensiveMatchData = executedCalls.some(
+          (c) =>
+            (c.fc.name === 'get_football_match_data' || c.fc.name === 'generate_accumulator_slip') &&
+            c.result?.ok,
+        );
+        if (gotComprehensiveMatchData) {
+          break;
+        }
+      }
+    } catch (loopErr) {
+      llmError = loopErr;
+      logger.warn(
+        'LLM tool-calling phase unavailable; switching to 4-pillar direct execution',
+        loopErr instanceof Error ? loopErr.message : String(loopErr),
+      );
+    }
   }
 
-  const usedFootballTools = toolTrace.some((t) => t.tool !== 'web_search');
+  let usedFootballTools = toolTrace.some((t) => t.tool !== 'web_search');
 
-  if (!finalResponse || !(finalResponse.text || '').trim()) {
-    const synthesisPrompt = usedFootballTools
-      ? 'Using ONLY the tool results already retrieved above, write the complete football analysis with inline [1], [2] citations (and append `<prediction_json>...</prediction_json>` if evaluating one specific match).'
-      : 'Using ONLY the search results retrieved above, write a direct, accurate answer to the user query with inline [1], [2] citations.';
+  // Guarantee ALL 4 PILLARS when a specific football match is requested even if the model skipped `get_football_match_data`
+  let brainHome = matchContext?.homeTeam || hintHome;
+  let brainAway = matchContext?.awayTeam || hintAway;
+  let brainComp = matchContext?.competition || hintComp;
 
-    finalResponse = await generateContentWithRetry(ai, {
-      model,
-      contents: [
-        ...currentContents,
-        {
-          role: 'user',
-          parts: [{ text: synthesisPrompt }],
-        },
-      ],
-      config: {
-        systemInstruction,
-      },
+  if (requestedMode !== 'general' && brainHome && brainAway && !matchContext) {
+    try {
+      const apiStartedAt = Date.now();
+      const forcedContext = await Promise.race([
+        getMatchPredictionContext({
+          homeTeam: brainHome,
+          awayTeam: brainAway,
+          competition: brainComp,
+          bypassCache: Boolean(options.bypassCache),
+        }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+      ]);
+      if (forcedContext) {
+        matchContext = forcedContext;
+        brainHome = forcedContext.homeTeam || brainHome;
+        brainAway = forcedContext.awayTeam || brainAway;
+        brainComp = forcedContext.competition || brainComp;
+        const formattedApiContext = registerToolSourcesAndBuildContext(
+          forcedContext,
+          globalSources,
+          urlToCitationIndex,
+        );
+        toolTrace.push({
+          tool: 'get_football_match_data',
+          args: { home_team: brainHome, away_team: brainAway, league: brainComp },
+          ok: Boolean(forcedContext.ok),
+          provider: forcedContext.structuredProvider || 'web_fallback',
+          cached: Boolean(forcedContext.cached),
+          latencyMs: forcedContext.cached ? 0 : Date.now() - apiStartedAt,
+          sourceCount: Array.isArray(forcedContext.sources) ? forcedContext.sources.length : 0,
+          footballEnriched: true,
+          deepSearchUsed: true,
+          deepSearchReason: '3-channel multi-market deep search (stats, odds, injuries) + Football API',
+          attempts: [],
+          llmContext: formattedApiContext,
+        });
+        usedFootballTools = true;
+      }
+    } catch (apiErr) {
+      logger.warn('Auto match context enrichment warning', apiErr instanceof Error ? apiErr.message : String(apiErr));
+    }
+  }
+
+  // Pillar 2: Historical SQLite archive (re-evaluate with final canonical home/away names)
+  const finalHistory =
+    requestedMode !== 'general' && brainHome && brainAway
+      ? buildHistoricalContext({ homeTeam: brainHome, awayTeam: brainAway, competition: brainComp })
+      : sqliteMemory;
+  if (requestedMode !== 'general' && finalHistory?.hasHistory) {
+    toolTrace.push({
+      tool: 'historical_memory',
+      args: { homeTeam: brainHome, awayTeam: brainAway, competition: brainComp },
+      ok: true,
+      provider: 'sqlite-archive',
+      cached: true,
+      latencyMs: 0,
+      sourceCount: 0,
+      footballEnriched: true,
+      deepSearchUsed: false,
+      attempts: [],
+      llmContext: finalHistory.block,
     });
   }
 
-  const rawText = (finalResponse?.text || '').trim();
+  // Pillar 1: Fuse Brain Engine quantitative analysis BEFORE final Gemini synthesis whenever a match is identified
+  if (requestedMode !== 'general' && runBrainHook && brainHome && brainAway && !calibratedBrain) {
+    try {
+      calibratedBrain = await runBrainHook({
+        homeTeam: brainHome,
+        awayTeam: brainAway,
+        competition: brainComp,
+        kickoffUtc: matchContext?.kickoffUtc || undefined,
+        matchContext,
+      });
+      if (calibratedBrain?.easiestOutcome) {
+        toolTrace.push({
+          tool: 'calibrated_brain_engine',
+          args: { homeTeam: brainHome, awayTeam: brainAway, competition: brainComp },
+          ok: true,
+          provider: 'apex90-brain-sqlite',
+          cached: false,
+          latencyMs: 0,
+          sourceCount: 0,
+          footballEnriched: true,
+          deepSearchUsed: false,
+          attempts: [],
+          llmContext: formatBrainAnalysisBlock(calibratedBrain),
+        });
+      }
+    } catch (brainErr) {
+      logger.warn('Pre-synthesis Brain Engine warning', brainErr instanceof Error ? brainErr.message : String(brainErr));
+    }
+  }
+
+  // If LLM tool-calling didn't run or couldn't fetch non-single-match football/general web context, pull live data directly
+  if (llmError && toolTrace.length === 0 && !(brainHome && brainAway)) {
+    const looksLikeFixturesQuery =
+      requestedMode !== 'general' &&
+      /\b(fixture|fixtures|schedule|scores?|today|tonight|live|standings|table|premier league|champions league|la liga|serie a|bundesliga|ligue 1|europa|football|soccer)\b/i.test(
+        userMessage,
+      );
+
+    if (looksLikeFixturesQuery) {
+      try {
+        const startedAt = Date.now();
+        const fixRes = await getFixturesAndLiveScores({
+          bypassCache: Boolean(options.bypassCache),
+        });
+        const formattedFix = registerToolSourcesAndBuildContext(
+          fixRes,
+          globalSources,
+          urlToCitationIndex,
+        );
+        toolTrace.push({
+          tool: 'get_football_match_data',
+          args: { query: userMessage.trim() },
+          ok: Boolean(fixRes.ok),
+          provider: fixRes.structuredProvider || fixRes.provider || 'football_api',
+          cached: Boolean(fixRes.cached),
+          latencyMs: fixRes.cached ? 0 : Date.now() - startedAt,
+          sourceCount: Array.isArray(fixRes.sources) ? fixRes.sources.length : 0,
+          footballEnriched: true,
+          deepSearchUsed: false,
+          attempts: [],
+          llmContext: formattedFix,
+        });
+        usedFootballTools = true;
+      } catch (fixErr) {
+        logger.warn('Fallback fixtures lookup warning', fixErr instanceof Error ? fixErr.message : String(fixErr));
+      }
+    }
+
+    const shouldRunWebFallback =
+      requestedMode === 'general'
+        ? userMessage.trim().split(/\s+/).length >= 3 || /\b(news|latest|what|who|why|how|when|where|price|score|result)\b/i.test(userMessage)
+        : true;
+
+    if (shouldRunWebFallback) {
+      try {
+        const startedAt = Date.now();
+        const webRes = await searchWeb({
+          query: userMessage.trim(),
+          mode: requestedMode === 'general' ? 'general' : 'football',
+          topic: options.topic || 'general',
+          timeRange: options.timeRange || undefined,
+          maxResults: 5,
+          bypassCache: Boolean(options.bypassCache),
+        });
+        const formattedWeb = registerToolSourcesAndBuildContext(
+          webRes,
+          globalSources,
+          urlToCitationIndex,
+        );
+        toolTrace.push({
+          tool: requestedMode === 'general' ? 'web_search' : 'search_football_intel',
+          args: { query: userMessage.trim() },
+          ok: Boolean(webRes.ok),
+          provider: webRes.provider || 'web_fallback',
+          cached: Boolean(webRes.cached),
+          latencyMs: webRes.cached ? 0 : Date.now() - startedAt,
+          sourceCount: Array.isArray(webRes.sources) ? webRes.sources.length : 0,
+          footballEnriched: requestedMode !== 'general',
+          deepSearchUsed: false,
+          attempts: webRes.attempts || [],
+          llmContext: formattedWeb,
+        });
+        if (requestedMode !== 'general') usedFootballTools = true;
+      } catch (webErr) {
+        logger.warn('Fallback web search warning', webErr instanceof Error ? webErr.message : String(webErr));
+      }
+    }
+  }
+
+  // If Gemini bypassed tools or needs synthesis grounded in the newly computed Brain + Historical + Live Search block, synthesize once
+  const brainBlock = formatBrainAnalysisBlock(calibratedBrain);
+  const refreshedHistoryBlock =
+    requestedMode !== 'general' && finalHistory?.hasHistory && !sqliteMemory.hasHistory
+      ? finalHistory.block
+      : '';
+  const apiContextInjection =
+    matchContext?.llmContext && !currentContents.some((c) => JSON.stringify(c).includes(matchContext.homeTeam))
+      ? `\n\n<football_api_and_web_context>\n${matchContext.llmContext}\n</football_api_and_web_context>`
+      : '';
+  const effectiveSystemInstruction = `${systemInstruction}${refreshedHistoryBlock ? `\n\n${refreshedHistoryBlock}` : ''}${apiContextInjection}${brainBlock ? `\n\n${brainBlock}` : ''}`;
+
+  if (
+    ai &&
+    !llmError &&
+    (!finalResponse ||
+      !(finalResponse.text || '').trim() ||
+      (calibratedBrain && !finalResponse.text?.includes(calibratedBrain.easiestOutcome?.selection)))
+  ) {
+    const synthesisPrompt =
+      usedFootballTools || calibratedBrain
+        ? 'Using ONLY the retrieved Football API, Web Search, Historical Memory, and `<brain_engine_analysis>` above, write a concise summarized football prediction (lead with the **Easiest Outcome** across all markets + top safer alternatives and **Best Evidence Pick**, followed by concise bullets for Brain Edge, Historical & Football API Form, and Live Web News/Risk under 170 words) with inline [1], [2] citations, and append `<prediction_json>...</prediction_json>` if evaluating one specific match.'
+        : 'Using ONLY the search results retrieved above, write a direct, concise answer to the user query with inline [1], [2] citations.';
+
+    try {
+      finalResponse = await generateContentWithRetry(ai, {
+        model,
+        contents: [
+          ...currentContents,
+          {
+            role: 'user',
+            parts: [{ text: synthesisPrompt }],
+          },
+        ],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: effectiveSystemInstruction,
+        },
+      });
+    } catch (synthErr) {
+      llmError = synthErr;
+      logger.warn(
+        'LLM synthesis unavailable; falling back to deterministic 4-pillar report',
+        synthErr instanceof Error ? synthErr.message : String(synthErr),
+      );
+    }
+  }
+
+  let rawText = (finalResponse?.text || '').trim();
+  if (!rawText) {
+    const deterministicText = buildDeterministicSynthesis({
+      requestedMode,
+      calibratedBrain,
+      matchContext,
+      finalHistory,
+      activeLiveMatch,
+      globalSources,
+      toolTrace,
+      userMessage,
+    });
+    if (deterministicText) {
+      rawText = deterministicText;
+    } else if (llmError) {
+      throw llmError;
+    }
+  }
+
   const totalLatencyMs = toolTrace.reduce((sum, t) => sum + (t.latencyMs || 0), 0);
   const providersList = [...new Set(toolTrace.map((t) => t.provider).filter(Boolean))];
 
@@ -656,20 +1147,46 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
 
   let structuredOutput = parsedInline.structuredOutput;
   if (!structuredOutput && requestedMode !== 'general') {
-    structuredOutput = await extractPredictionFallback({
-      ai,
-      model,
-      userMessage,
-      finalText: cleanText,
-      matchContext,
-      globalSources,
-    });
+    if (calibratedBrain?.predictionCard) {
+      structuredOutput = buildCardFromCalibratedBrain(calibratedBrain, matchContext, globalSources);
+    } else if (ai && !llmError) {
+      structuredOutput = await extractPredictionFallback({
+        ai,
+        model,
+        userMessage,
+        finalText: cleanText,
+        matchContext,
+        globalSources,
+      });
+    }
+  }
+
+  if (activeLiveMatch?.isLive && structuredOutput?.predictionCard) {
+    const minStr =
+      activeLiveMatch.elapsedMinute !== null && activeLiveMatch.elapsedMinute !== undefined
+        ? `${activeLiveMatch.elapsedMinute}'`
+        : activeLiveMatch.status;
+    structuredOutput.predictionCard.kickoff = `LIVE ${minStr} · ${activeLiveMatch.score.home}-${activeLiveMatch.score.away}`;
+  }
+
+  if (structuredOutput?.predictionCard) {
+    const card = structuredOutput.predictionCard;
+    logger.predict(
+      `${card.homeTeam?.name} vs ${card.awayTeam?.name}`,
+      `${card.bestEvidencePick?.marketCategory || 'Market'}: ${card.bestEvidencePick?.selection || card.picks?.primary?.value}`,
+      card.bestEvidencePick?.confidence || 'n/a',
+      activeLiveMatch?.isLive ? 'IN_PLAY' : card.riskLevel || 'VERDICT',
+    );
   }
 
   return {
+    brand: APEX90_BRAND.name,
+    tagline: APEX90_BRAND.tagline,
     text: cleanText,
     sources: globalSources,
     matchContext,
+    calibratedBrain,
+    liveMatch: activeLiveMatch,
     predictionCard: structuredOutput?.predictionCard || null,
     predictionJson: structuredOutput?.predictionJson || null,
     toolTrace,
@@ -696,6 +1213,165 @@ export async function runFootballChat(userMessage, chatHistory = [], options = {
   };
 }
 
+function buildDeterministicSynthesis({
+  requestedMode,
+  calibratedBrain,
+  matchContext,
+  finalHistory,
+  activeLiveMatch,
+  globalSources,
+  toolTrace,
+}) {
+  const safeSources = globalSources.map(toSafeHttpSource).filter(Boolean);
+  const citationTags = safeSources
+    .slice(0, 3)
+    .map((_, idx) => `[${idx + 1}]`)
+    .join(' ');
+
+  if (requestedMode !== 'general' && calibratedBrain) {
+    const homeName = calibratedBrain.homeTeam?.name || matchContext?.homeTeam || 'Home';
+    const awayName = calibratedBrain.awayTeam?.name || matchContext?.awayTeam || 'Away';
+    const competition = calibratedBrain.competition || matchContext?.competition || 'Football';
+    const easy = calibratedBrain.easiestOutcome;
+    const alts = Array.isArray(calibratedBrain.easyAlternatives)
+      ? calibratedBrain.easyAlternatives
+          .slice(0, 3)
+          .map((a) => `${a.selection} (${a.probability}%)`)
+          .join(' · ')
+      : '';
+    const probs = calibratedBrain.probabilities || {};
+    const xg = calibratedBrain.expectedGoals || {};
+    const homeFormArr = parseFormArray(
+      matchContext?.homeForm?.overallLast5?.form || calibratedBrain.homeTeam?.form,
+    );
+    const awayFormArr = parseFormArray(
+      matchContext?.awayForm?.overallLast5?.form || calibratedBrain.awayTeam?.form,
+    );
+    const homeFormStr = homeFormArr.length ? homeFormArr.join('-') : 'n/a';
+    const awayFormStr = awayFormArr.length ? awayFormArr.join('-') : 'n/a';
+    const ms = matchContext?.mismatchAnalysis?.mismatchSummary || {};
+    const mismatchNote =
+      ms.homeStrong?.[0] || ms.awayWeak?.[0] || ms.awayStrong?.[0] || safeSources[0]?.title || '';
+
+    const liveBanner = activeLiveMatch?.isLive
+      ? `\n- **Live In-Play:** ${activeLiveMatch.elapsedMinute ?? activeLiveMatch.status}' · **${activeLiveMatch.score?.home ?? 0}-${activeLiveMatch.score?.away ?? 0}**`
+      : '';
+
+    const lines = [
+      `### ${homeName} vs ${awayName} (${competition})`,
+      '',
+      easy
+        ? `**Easiest Outcome (All Markets):** **${easy.selection}** (${easy.marketCategory}) — **${easy.probability}%** (Fair ${easy.fairOdds} · ${easy.difficultyTier}). ${easy.reason}${citationTags ? ` ${citationTags}` : ''}`
+        : null,
+      alts ? `**Safer Alternatives:** ${alts}` : null,
+      `**Best Evidence Pick:** **${calibratedBrain.selectedSelection}** (${calibratedBrain.selectedMarket}) — **${calibratedBrain.confidence}%** · Gate: **${calibratedBrain.decisionBadgeLabel || calibratedBrain.decision}**`,
+      '',
+      `- **Brain & Model Edge:** 1X2: ${homeName} ${Math.round(probs.home || 0)}% | Draw ${Math.round(probs.draw || 0)}% | ${awayName} ${Math.round(probs.away || 0)}% · xG ${xg.home ?? '-'}-${xg.away ?? '-'} · BTTS Yes ${probs.bttsYes ?? '-'}% · Over 2.5 ${probs.over25 ?? '-'}% (${calibratedBrain.statsCompleteness}/100 completeness).`,
+      `- **Historical & Football API Form:** ${homeName} [${homeFormStr}] (${calibratedBrain.homeTeam?.sampleSize || 0} stored matches) vs ${awayName} [${awayFormStr}] (${calibratedBrain.awayTeam?.sampleSize || 0} stored matches).${finalHistory?.hasHistory ? ' Grounded in SQLite H2H/archive.' : ''}${liveBanner}`,
+      `- **Live Web & Risk (${calibratedBrain.predictionCard?.riskLevel || 'Medium'}):** ${mismatchNote ? `${mismatchNote}. ` : ''}${calibratedBrain.explanation || 'Evaluated across Brain, SQLite Historical Memory, Football API, and Live Web Search.'}${citationTags ? ` ${citationTags}` : ''}`,
+    ].filter((line) => line !== null);
+
+    return lines.join('\n');
+  }
+
+  if (requestedMode !== 'general' && (matchContext?.llmContext || toolTrace.length > 0)) {
+    const contextSnippet =
+      matchContext?.llmContext ||
+      toolTrace
+        .map((t) => t.llmContext)
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, 1200);
+    if (safeSources.length > 0) {
+      const bullets = safeSources
+        .slice(0, 5)
+        .map((s, idx) => `- **${s.title}**${s.snippet ? ` — ${s.snippet.slice(0, 180)}` : ''} [${idx + 1}]`)
+        .join('\n');
+      return `### Apex 90 Live Football Intelligence\n\n${bullets}`;
+    }
+    if (contextSnippet) {
+      return `### Apex 90 Football Context\n\n${contextSnippet}`;
+    }
+  }
+
+  if (safeSources.length > 0) {
+    const bullets = safeSources
+      .slice(0, 5)
+      .map((s, idx) => `- **${s.title}**${s.snippet ? ` — ${s.snippet.slice(0, 200)}` : ''} [${idx + 1}]`)
+      .join('\n');
+    return `Here are the latest verified web search findings:\n\n${bullets}`;
+  }
+
+  return null;
+}
+
+function buildCardFromCalibratedBrain(calibratedBrain, matchContext, globalSources) {
+  const baseCard = calibratedBrain?.predictionCard;
+  if (!baseCard) return null;
+
+  const safeSources = (globalSources && globalSources.length > 0
+    ? globalSources
+    : Array.isArray(baseCard.sources)
+      ? baseCard.sources
+      : []
+  )
+    .map(toSafeHttpSource)
+    .filter(Boolean)
+    .slice(0, 6)
+    .map((s, idx) => ({ index: idx + 1, ...s }));
+
+  const fallbackMismatch = matchContext?.mismatchAnalysis?.mismatchSummary || {};
+  const existingMismatch = baseCard.mismatchSummary || {};
+  const mismatchSummary = {
+    homeStrong: sanitizeStringArray(existingMismatch.homeStrong, fallbackMismatch.homeStrong),
+    homeWeak: sanitizeStringArray(existingMismatch.homeWeak, fallbackMismatch.homeWeak),
+    awayStrong: sanitizeStringArray(existingMismatch.awayStrong, fallbackMismatch.awayStrong),
+    awayWeak: sanitizeStringArray(existingMismatch.awayWeak, fallbackMismatch.awayWeak),
+  };
+
+  const homeHistory = Array.isArray(matchContext?.homeForm?.overallLast5?.matchHistory)
+    ? matchContext.homeForm.overallLast5.matchHistory.slice(0, 5)
+    : baseCard.homeTeam?.performanceHistory;
+  const awayHistory = Array.isArray(matchContext?.awayForm?.overallLast5?.matchHistory)
+    ? matchContext.awayForm.overallLast5.matchHistory.slice(0, 5)
+    : baseCard.awayTeam?.performanceHistory;
+
+  const predictionCard = {
+    ...baseCard,
+    homeTeam: {
+      ...baseCard.homeTeam,
+      ...(Array.isArray(homeHistory) && homeHistory.length > 0
+        ? { performanceHistory: homeHistory }
+        : {}),
+    },
+    awayTeam: {
+      ...baseCard.awayTeam,
+      ...(Array.isArray(awayHistory) && awayHistory.length > 0
+        ? { performanceHistory: awayHistory }
+        : {}),
+    },
+    mismatchSummary,
+    sources: safeSources,
+  };
+
+  const predictionJson = {
+    match: `${predictionCard.homeTeam?.name} vs ${predictionCard.awayTeam?.name}`,
+    competition: predictionCard.competition,
+    kickoff: predictionCard.kickoff,
+    mismatchSummary,
+    ...(predictionCard.easiestOutcome ? { easiestOutcome: predictionCard.easiestOutcome } : {}),
+    bestEvidencePick: predictionCard.bestEvidencePick,
+    allAnalyzedMarkets: predictionCard.allAnalyzedMarkets,
+    sources: safeSources.map((s) => ({
+      title: s.title,
+      url: s.url,
+      domain: s.domain,
+    })),
+  };
+
+  return { predictionCard, predictionJson };
+}
+
 function toSafeHttpSource(src) {
   if (!src?.url || typeof src.url !== 'string') return null;
   try {
@@ -707,6 +1383,9 @@ function toSafeHttpSource(src) {
       domain: parsed.hostname.replace(/^www\./, ''),
       favicon: typeof src.favicon === 'string' ? src.favicon : undefined,
       provider: typeof src.provider === 'string' ? src.provider : undefined,
+      verified: Boolean(src.verified),
+      snippet: typeof src.snippet === 'string' ? src.snippet : undefined,
+      publishedAt: src.publishedAt ?? null,
     };
   } catch {
     return null;
@@ -753,10 +1432,17 @@ function parseFormArray(rawForm) {
   return valid.slice(-5);
 }
 
+function parsePercentNumber(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const cleaned = String(raw ?? '').replace(/[^0-9.-]/g, '');
+  const val = Number.parseFloat(cleaned);
+  return Number.isFinite(val) ? val : 0;
+}
+
 function normalizeProbabilities(homeRaw, drawRaw, awayRaw) {
-  const h = Math.max(0, Number(homeRaw) || 0);
-  const d = Math.max(0, Number(drawRaw) || 0);
-  const a = Math.max(0, Number(awayRaw) || 0);
+  const h = Math.max(0, parsePercentNumber(homeRaw));
+  const d = Math.max(0, parsePercentNumber(drawRaw));
+  const a = Math.max(0, parsePercentNumber(awayRaw));
   const total = h + d + a;
   if (total <= 0) return null;
 
@@ -794,17 +1480,7 @@ function formatKickoffLabel(isoOrText) {
   const trimmed = isoOrText.trim();
   const parsed = Date.parse(trimmed);
   if (!Number.isNaN(parsed) && /^\d{4}-\d{2}-\d{2}T/.test(trimmed)) {
-    const d = new Date(parsed);
-    return (
-      d.toLocaleString('en-GB', {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        timeZone: 'UTC',
-        hour12: false,
-      }) + ' UTC'
-    );
+    return formatZambiaDateTimeCAT(trimmed);
   }
   return trimmed;
 }
@@ -982,6 +1658,26 @@ function buildNormalizedPredictionArtifacts(parsed, cleanBodyText, matchContext,
   }
   prioritizedSources.sort((a, b) => a.index - b.index);
 
+  const homePerformanceHistory = Array.isArray(matchContext?.homeForm?.overallLast5?.matchHistory)
+    ? matchContext.homeForm.overallLast5.matchHistory.slice(0, 5)
+    : undefined;
+  const awayPerformanceHistory = Array.isArray(matchContext?.awayForm?.overallLast5?.matchHistory)
+    ? matchContext.awayForm.overallLast5.matchHistory.slice(0, 5)
+    : undefined;
+
+  const rawEasy = parsed.easiestOutcome || {};
+  const easiestOutcome =
+    rawEasy.selection || rawEasy.marketCategory
+      ? {
+          marketCategory: String(rawEasy.marketCategory || 'Double Chance / Safe Goal').trim(),
+          selection: String(rawEasy.selection || bestEvidencePick.selection).trim(),
+          confidence: String(rawEasy.confidence || bestEvidencePick.confidence).trim(),
+          fairOdds: String(rawEasy.fairOdds || '').trim() || undefined,
+          difficultyTier: String(rawEasy.difficultyTier || 'High-Safety Easy').trim(),
+          reason: expandMultiCitations(String(rawEasy.reason || '').replace(/<[^>]*>/g, '').trim()),
+        }
+      : undefined;
+
   const predictionCard = {
     competition,
     kickoff,
@@ -990,11 +1686,17 @@ function buildNormalizedPredictionArtifacts(parsed, cleanBodyText, matchContext,
       name: homeName,
       short: toTeamShortCode(homeName, parsed.homeShort || parsed.home_team_short),
       form: homeForm,
+      ...(homePerformanceHistory && homePerformanceHistory.length > 0
+        ? { performanceHistory: homePerformanceHistory }
+        : {}),
     },
     awayTeam: {
       name: awayName,
       short: toTeamShortCode(awayName, parsed.awayShort || parsed.away_team_short),
       form: awayForm,
+      ...(awayPerformanceHistory && awayPerformanceHistory.length > 0
+        ? { performanceHistory: awayPerformanceHistory }
+        : {}),
     },
     probabilities,
     picks: {
@@ -1015,6 +1717,7 @@ function buildNormalizedPredictionArtifacts(parsed, cleanBodyText, matchContext,
       },
     },
     mismatchSummary,
+    ...(easiestOutcome ? { easiestOutcome } : {}),
     bestEvidencePick,
     allAnalyzedMarkets,
     analysis: cleanSummary || cleanBodyText.slice(0, 420),
@@ -1026,6 +1729,7 @@ function buildNormalizedPredictionArtifacts(parsed, cleanBodyText, matchContext,
     competition,
     kickoff,
     mismatchSummary,
+    ...(easiestOutcome ? { easiestOutcome } : {}),
     bestEvidencePick,
     allAnalyzedMarkets,
     sources: prioritizedSources.map((s) => ({
@@ -1096,7 +1800,9 @@ async function extractPredictionFallback({
         `Competition: ${matchContext.competition}`,
         `Home: ${matchContext.homeTeam}`,
         `Away: ${matchContext.awayTeam}`,
-        matchContext.kickoffUtc ? `Kickoff UTC: ${matchContext.kickoffUtc}` : null,
+        matchContext.kickoffUtc
+          ? `Kickoff CAT (Africa/Lusaka): ${formatZambiaDateTimeCAT(matchContext.kickoffUtc)}`
+          : null,
         matchContext.homeForm?.overallLast5?.form
           ? `Home Last 5 Form (structured): ${matchContext.homeForm.overallLast5.form}`
           : null,
@@ -1160,6 +1866,17 @@ async function extractPredictionFallback({
                 evidenceRationale: { type: Type.STRING },
               },
             },
+            easiestOutcome: {
+              type: Type.OBJECT,
+              properties: {
+                marketCategory: { type: Type.STRING },
+                selection: { type: Type.STRING },
+                confidence: { type: Type.STRING },
+                fairOdds: { type: Type.STRING },
+                difficultyTier: { type: Type.STRING },
+                reason: { type: Type.STRING },
+              },
+            },
             allAnalyzedMarkets: {
               type: Type.ARRAY,
               items: {
@@ -1194,7 +1911,12 @@ async function extractPredictionFallback({
       },
     });
 
-    const parsed = JSON.parse((res.text || '{}').trim());
+    const rawJsonText = (res.text || '{}')
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const parsed = JSON.parse(rawJsonText || '{}');
     return buildNormalizedPredictionArtifacts(parsed, finalText, matchContext, globalSources);
   } catch {
     return null;

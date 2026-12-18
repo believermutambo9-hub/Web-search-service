@@ -19,13 +19,13 @@ export function MarkdownWithCitations({
   const blocks = splitBlocks(text);
 
   return (
-    <div className="space-y-3 text-[15px] leading-relaxed text-slate-800">
+    <div className="space-y-3 text-[15px] leading-relaxed text-slate-800 dark:text-slate-200">
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
           return (
             <pre
               key={idx}
-              className="overflow-x-auto rounded-xl border border-slate-200 bg-slate-950 p-3.5 text-xs leading-relaxed text-slate-100"
+              className="overflow-x-auto rounded-xl border border-slate-200 bg-slate-950 p-3.5 text-xs leading-relaxed text-slate-100 dark:border-slate-800"
             >
               <code>{block.content}</code>
             </pre>
@@ -36,7 +36,7 @@ export function MarkdownWithCitations({
           return (
             <h4
               key={idx}
-              className="pt-1 text-base font-semibold text-slate-900"
+              className="pt-1 text-base font-semibold text-slate-900 dark:text-slate-100"
             >
               {renderInlineTokens(block.content, sources, onCitationHover)}
             </h4>
@@ -45,7 +45,7 @@ export function MarkdownWithCitations({
 
         if (block.type === 'list') {
           return (
-            <ul key={idx} className="list-disc space-y-1.5 pl-5 text-slate-800">
+            <ul key={idx} className="list-disc space-y-1.5 pl-5 text-slate-800 dark:text-slate-200">
               {block.items.map((item, itemIdx) => (
                 <li key={itemIdx} className="leading-relaxed">
                   {renderInlineTokens(item, sources, onCitationHover)}
@@ -56,7 +56,7 @@ export function MarkdownWithCitations({
         }
 
         return (
-          <p key={idx} className="leading-relaxed text-slate-800">
+          <p key={idx} className="leading-relaxed text-slate-800 dark:text-slate-200">
             {renderInlineTokens(block.content, sources, onCitationHover)}
           </p>
         );
@@ -172,7 +172,7 @@ function renderInlineTokens(
             title={targetSource.title}
             onMouseEnter={() => onCitationHover?.(num)}
             onMouseLeave={() => onCitationHover?.(null)}
-            className="mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-0.5 items-center justify-center rounded bg-blue-50 px-1 font-mono text-[11px] font-semibold text-blue-700 ring-1 ring-inset ring-blue-200 transition-colors hover:bg-blue-600 hover:text-white tabular-nums"
+            className="mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-0.5 items-center justify-center rounded bg-blue-50 px-1 font-mono text-[11px] font-semibold text-blue-700 ring-1 ring-inset ring-blue-200 transition-colors hover:bg-blue-600 hover:text-white tabular-nums dark:bg-blue-950/60 dark:text-blue-300 dark:ring-blue-800"
           >
             {num}
           </a>
@@ -182,7 +182,7 @@ function renderInlineTokens(
       return (
         <span
           key={idx}
-          className="mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-0.5 items-center justify-center rounded bg-slate-100 px-1 font-mono text-[11px] font-medium text-slate-600 tabular-nums"
+          className="mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-0.5 items-center justify-center rounded bg-slate-100 px-1 font-mono text-[11px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300"
         >
           {num}
         </span>
@@ -193,7 +193,7 @@ function renderInlineTokens(
       return (
         <code
           key={idx}
-          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[13px] text-slate-900"
+          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[13px] text-slate-900 dark:bg-slate-800 dark:text-slate-100"
         >
           {part.slice(1, -1)}
         </code>
@@ -202,7 +202,7 @@ function renderInlineTokens(
 
     if (part.startsWith('**') && part.endsWith('**')) {
       return (
-        <strong key={idx} className="font-semibold text-slate-900">
+        <strong key={idx} className="font-semibold text-slate-900 dark:text-white">
           {part.slice(2, -2)}
         </strong>
       );

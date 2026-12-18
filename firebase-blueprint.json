@@ -1,0 +1,214 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user preferences synced across devices without storing PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Optional display label for the workspace.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "preferredTheme": {
+          "type": "string",
+          "description": "Persisted light or dark workspace theme.",
+          "enum": ["light", "dark"],
+          "maxLength": 10
+        },
+        "preferredPreset": {
+          "type": "string",
+          "description": "Default research search mode preset.",
+          "enum": ["all", "academic", "news", "code", "stats"],
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": ["uid", "preferredTheme", "preferredPreset", "createdAt", "updatedAt"]
+    },
+    "SavedPredictionDoc": {
+      "title": "SavedPredictionDoc",
+      "description": "User-saved football match prediction card stored natively in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "matchTitle": {
+          "type": "string",
+          "description": "Fixture title (Home vs Away).",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "competition": {
+          "type": "string",
+          "description": "Competition or league name.",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "kickoff": {
+          "type": "string",
+          "description": "Kickoff timestamp or display label.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "bestPick": {
+          "type": "string",
+          "description": "Selected market pick.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "confidence": {
+          "type": "string",
+          "description": "Confidence label or percentage.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "decision": {
+          "type": "string",
+          "description": "Evidence Gate decision state.",
+          "enum": ["STRONG PICK", "LEAN", "NO PICK"],
+          "maxLength": 24
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the saved prediction.",
+          "enum": ["active", "archived"],
+          "maxLength": 16
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional user notes on the pick.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "matchTitle",
+        "competition",
+        "kickoff",
+        "bestPick",
+        "confidence",
+        "decision",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ResearchBookmarkDoc": {
+      "title": "ResearchBookmarkDoc",
+      "description": "Saved research Evidence Gate snapshot and post-outcome status per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "queryText": {
+          "type": "string",
+          "description": "Normalized research query text.",
+          "minLength": 2,
+          "maxLength": 300
+        },
+        "decisionState": {
+          "type": "string",
+          "description": "Evidence Gate state for the research result.",
+          "enum": [
+            "HIGH CONFIDENCE / STRONG PICK",
+            "MODERATE / LEAN",
+            "INSUFFICIENT EVIDENCE / NO PICK"
+          ],
+          "maxLength": 60
+        },
+        "confidenceScore": {
+          "type": "number",
+          "description": "Numeric confidence percentage (0 to 100)."
+        },
+        "sourceCount": {
+          "type": "number",
+          "description": "Number of corroborating sources."
+        },
+        "outcomeStatus": {
+          "type": "string",
+          "description": "Post-outcome grading status; terminal once accurate or inaccurate.",
+          "enum": ["pending", "accurate", "inaccurate"],
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when bookmarked."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "queryText",
+        "decisionState",
+        "confidenceScore",
+        "sourceCount",
+        "outcomeStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "User workspace preferences keyed by authenticated Firebase Auth UID."
+    },
+    "/users/{userId}/savedPredictions/{predictionId}": {
+      "schema": {
+        "$ref": "#/entities/SavedPredictionDoc"
+      },
+      "description": "Per-user saved match predictions synced to Firestore."
+    },
+    "/users/{userId}/researchBookmarks/{bookmarkId}": {
+      "schema": {
+        "$ref": "#/entities/ResearchBookmarkDoc"
+      },
+      "description": "Per-user Evidence Gate research bookmarks and verified outcomes."
+    }
+  }
+}

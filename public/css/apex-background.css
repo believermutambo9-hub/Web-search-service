@@ -1,0 +1,105 @@
+/* ==========================================================================
+   Apex 90 (APEX90) — Dual-Engine Animated Stadium Background & Frosted Layer
+   Primary: Looping muted inline <video class="apex-bg-video">
+   Fallback: 60fps HTML5 <canvas class="apex-bg-canvas"> motion engine
+   ========================================================================== */
+
+.apex-bg-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: #090d14;
+  user-select: none;
+  transform: translateZ(0);
+}
+
+.apex-bg-video,
+.apex-bg-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.apex-bg-video {
+  object-fit: cover;
+  object-position: center 26%;
+  opacity: 0.78;
+  z-index: 0;
+}
+
+.apex-bg-canvas {
+  display: none;
+  z-index: 1;
+}
+
+.apex-bg-vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 78% 68% at 54% 44%,
+      rgba(9, 13, 20, 0.16) 0%,
+      rgba(9, 13, 20, 0.68) 68%,
+      rgba(9, 13, 20, 0.94) 100%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(9, 13, 20, 0.56) 0%,
+      rgba(9, 13, 20, 0.34) 48%,
+      rgba(9, 13, 20, 0.86) 100%
+    );
+}
+
+/* Soft daylight veil when light mode is explicitly toggled */
+html:not(.dark) .apex-bg-video,
+html:not(.dark) .apex-bg-canvas {
+  opacity: 0.24;
+}
+
+html:not(.dark) .apex-bg-vignette {
+  background: linear-gradient(
+    180deg,
+    rgba(241, 245, 249, 0.8) 0%,
+    rgba(244, 247, 246, 0.85) 55%,
+    rgba(236, 244, 241, 0.92) 100%
+  );
+}
+
+/* Foreground Stacking & Frosted Glass Surfaces */
+.slip-card,
+.tracker-shell,
+.app-container,
+main {
+  position: relative;
+  z-index: 1;
+}
+
+.dark .slip-card,
+.dark .tracker-shell,
+.dark .app-container,
+.slip-card.apex-frosted-dark,
+.tracker-shell.apex-frosted-dark,
+.app-container.apex-frosted-dark {
+  background-color: rgba(15, 23, 42, 0.92);
+}
+
+html:not(.dark) .slip-card,
+html:not(.dark) .tracker-shell,
+html:not(.dark) .app-container {
+  background-color: rgba(255, 255, 255, 0.94);
+}
+
+/* Reduced Motion Accessibility Compliance */
+@media (prefers-reduced-motion: reduce) {
+  .apex-bg-video {
+    animation: none !important;
+    transform: none !important;
+  }
+}

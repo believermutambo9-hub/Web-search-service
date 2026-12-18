@@ -1,0 +1,364 @@
+/* ==========================================================================
+   Apex 90 (APEX90) — Stadium Backdrop, Tactical Pitch & Frosted Glass Theme
+   GPU-composited animations (transform, opacity, stroke-dashoffset only).
+   ========================================================================== */
+
+:root {
+  --apex-cyan: #22d3ee;
+  --apex-gold: #facc15;
+  --apex-emerald: #10b981;
+  --apex-glass-dark: rgba(17, 24, 36, 0.88);
+  --apex-glass-dark-elevated: rgba(15, 23, 42, 0.92);
+  --apex-glass-light: rgba(255, 255, 255, 0.88);
+  --apex-glass-border-dark: rgba(148, 163, 184, 0.18);
+  --apex-glass-border-light: rgba(203, 213, 225, 0.85);
+}
+
+/* Foreground App Shell & Elevated Containers (z-index: 1) */
+.apex-app-shell {
+  position: relative;
+  z-index: 1;
+}
+
+.apex-glass-card {
+  position: relative;
+  z-index: 1;
+  background-color: rgba(255, 255, 255, 0.94);
+  border-color: var(--apex-glass-border-light);
+}
+
+.dark .apex-glass-card {
+  background-color: rgba(15, 23, 42, 0.92);
+  border-color: var(--apex-glass-border-dark);
+}
+
+.apex-glass-bar {
+  position: relative;
+  z-index: 20;
+  background-color: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.dark .apex-glass-bar {
+  background-color: rgba(15, 23, 42, 0.92);
+  border-color: var(--apex-glass-border-dark);
+}
+
+.apex-glass-subtle {
+  position: relative;
+  z-index: 1;
+  background-color: rgba(248, 250, 252, 0.9);
+}
+
+.dark .apex-glass-subtle {
+  background-color: rgba(17, 24, 36, 0.9);
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+/* Subtle Stadium Scan Grid & Pitch Perspective Layer */
+.apex-pitch-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.78;
+  will-change: opacity;
+}
+
+html:not(.dark) .apex-pitch-layer {
+  opacity: 0.28;
+}
+
+.apex-tactical-vector {
+  stroke-dasharray: 10 8;
+  animation: apex-tactical-flow 26s linear infinite;
+}
+
+/* Striker Volley Showcase Container (Bottom-Right Quadrant, Responsive) */
+.apex-striker-wrap {
+  position: absolute;
+  right: -2%;
+  bottom: -2%;
+  width: min(74vw, 660px);
+  height: min(62vh, 520px);
+  opacity: 0.68;
+  transform: translate3d(0, 0, 0);
+  will-change: transform, opacity;
+}
+
+html:not(.dark) .apex-striker-wrap {
+  opacity: 0.22;
+}
+
+@media (max-width: 640px) {
+  .apex-striker-wrap {
+    right: -14%;
+    bottom: 2%;
+    width: 96vw;
+    height: 44vh;
+    opacity: 0.45;
+  }
+}
+
+/* GPU-Composited Footballer Volley Motion (~6.4s smooth athletic cycle) */
+.apex-striker-rig {
+  transform-box: fill-box;
+  transform-origin: 54% 68%;
+  animation: apex-striker-leap 6.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform;
+}
+
+.apex-striker-kicking-leg {
+  transform-box: fill-box;
+  transform-origin: 89% 76%;
+  animation: apex-volley-kick 6.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform;
+}
+
+.apex-striker-trailing-arm {
+  transform-box: fill-box;
+  transform-origin: 8% 87%;
+  animation: apex-arm-counter 6.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform;
+}
+
+.apex-volley-ball {
+  transform-box: fill-box;
+  transform-origin: center center;
+  animation: apex-ball-flight 6.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.apex-energy-trail {
+  stroke-dasharray: 420;
+  stroke-dashoffset: 420;
+  animation: apex-trail-sweep 6.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.apex-energy-trail-secondary {
+  stroke-dasharray: 380;
+  stroke-dashoffset: 380;
+  animation: apex-trail-sweep-secondary 6.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: stroke-dashoffset, opacity;
+}
+
+.apex-impact-ring {
+  transform-box: fill-box;
+  transform-origin: center center;
+  animation: apex-impact-pulse 6.4s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+.apex-floodlight-beam {
+  animation: apex-floodlight-breathe 11s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+@keyframes apex-tactical-flow {
+  0% {
+    stroke-dashoffset: 0;
+  }
+  100% {
+    stroke-dashoffset: -144;
+  }
+}
+
+@keyframes apex-floodlight-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.72;
+    transform: translate3d(-12px, 6px, 0) scale(1.03);
+  }
+}
+
+@keyframes apex-striker-leap {
+  0%,
+  12% {
+    transform: translate3d(10px, 14px, 0) rotate(5deg) scale(0.98);
+  }
+  26% {
+    transform: translate3d(-4px, -16px, 0) rotate(-7deg) scale(1.01);
+  }
+  34% {
+    transform: translate3d(-10px, -22px, 0) rotate(-13deg) scale(1.02);
+  }
+  44% {
+    transform: translate3d(-6px, -12px, 0) rotate(-8deg) scale(1);
+  }
+  72%,
+  100% {
+    transform: translate3d(10px, 14px, 0) rotate(5deg) scale(0.98);
+  }
+}
+
+@keyframes apex-volley-kick {
+  0%,
+  14% {
+    transform: rotate(32deg);
+  }
+  28% {
+    transform: rotate(-16deg);
+  }
+  34% {
+    transform: rotate(-48deg);
+  }
+  46% {
+    transform: rotate(-28deg);
+  }
+  74%,
+  100% {
+    transform: rotate(32deg);
+  }
+}
+
+@keyframes apex-arm-counter {
+  0%,
+  14% {
+    transform: rotate(-12deg);
+  }
+  34% {
+    transform: rotate(22deg);
+  }
+  74%,
+  100% {
+    transform: rotate(-12deg);
+  }
+}
+
+@keyframes apex-ball-flight {
+  0% {
+    opacity: 0;
+    transform: translate3d(88px, -135px, 0) scale(0.75) rotate(0deg);
+  }
+  12% {
+    opacity: 0.92;
+    transform: translate3d(42px, -58px, 0) scale(0.92) rotate(50deg);
+  }
+  30% {
+    opacity: 1;
+    transform: translate3d(0px, 0px, 0) scale(1.06) rotate(135deg);
+  }
+  33% {
+    opacity: 1;
+    transform: translate3d(-8px, -6px, 0) scale(1.12, 0.92) rotate(175deg);
+  }
+  58% {
+    opacity: 0.96;
+    transform: translate3d(-245px, -150px, 0) scale(0.76) rotate(420deg);
+  }
+  78% {
+    opacity: 0;
+    transform: translate3d(-395px, -210px, 0) scale(0.48) rotate(590deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(88px, -135px, 0) scale(0.75) rotate(0deg);
+  }
+}
+
+@keyframes apex-trail-sweep {
+  0%,
+  29% {
+    opacity: 0;
+    stroke-dashoffset: 420;
+  }
+  34% {
+    opacity: 0.95;
+    stroke-dashoffset: 340;
+  }
+  62% {
+    opacity: 0.82;
+    stroke-dashoffset: 0;
+  }
+  80%,
+  100% {
+    opacity: 0;
+    stroke-dashoffset: -280;
+  }
+}
+
+@keyframes apex-trail-sweep-secondary {
+  0%,
+  31% {
+    opacity: 0;
+    stroke-dashoffset: 380;
+  }
+  36% {
+    opacity: 0.72;
+    stroke-dashoffset: 300;
+  }
+  64% {
+    opacity: 0.56;
+    stroke-dashoffset: 0;
+  }
+  82%,
+  100% {
+    opacity: 0;
+    stroke-dashoffset: -240;
+  }
+}
+
+@keyframes apex-impact-pulse {
+  0%,
+  30% {
+    opacity: 0;
+    transform: scale(0.2);
+  }
+  34% {
+    opacity: 0.95;
+    transform: scale(0.75);
+  }
+  48% {
+    opacity: 0;
+    transform: scale(2.15);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.15);
+  }
+}
+
+/* Full Reduced Motion Accessibility Compliance */
+@media (prefers-reduced-motion: reduce) {
+  .apex-tactical-vector,
+  .apex-floodlight-beam,
+  .apex-striker-rig,
+  .apex-striker-kicking-leg,
+  .apex-striker-trailing-arm,
+  .apex-volley-ball,
+  .apex-energy-trail,
+  .apex-energy-trail-secondary,
+  .apex-impact-ring {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .apex-striker-rig {
+    transform: translate3d(-6px, -14px, 0) rotate(-9deg);
+  }
+
+  .apex-striker-kicking-leg {
+    transform: rotate(-34deg);
+  }
+
+  .apex-volley-ball {
+    opacity: 0.92;
+    transform: translate3d(-120px, -78px, 0) scale(0.92);
+  }
+
+  .apex-energy-trail {
+    opacity: 0.35;
+    stroke-dashoffset: 160;
+  }
+
+  .apex-energy-trail-secondary,
+  .apex-impact-ring {
+    opacity: 0;
+  }
+}

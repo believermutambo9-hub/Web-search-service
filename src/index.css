@@ -1,25 +1,36 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
-    --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-    --font-body: "Manrope", ui-sans-serif, system-ui, sans-serif;
+    --font-display: "Barlow Condensed", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+    --font-body: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body {
+    overflow-x: clip;
   }
 
   html {
     font-family: var(--font-body);
-    background-color: #f8fafc;
+    background-color: #f4f7f6;
     color: #0f172a;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
   }
 
-  h1,
-  h2,
-  h3,
-  h4 {
-    font-family: var(--font-display);
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
+  }
+
+  html.dark {
+    background-color: #060a12;
+    color: #f1f5f9;
   }
 
   code,
@@ -29,10 +40,127 @@
   }
 }
 
+.font-display {
+  font-family: var(--font-display);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
 .text-balance {
   text-wrap: balance;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.px-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Compositor-only (transform + opacity) animations for smooth scrolling */
+@keyframes prediction-card-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.97) translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes verdict-strip-pulse {
+  0% {
+    opacity: 0.78;
+    transform: scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.apex-verdict-strong {
+  --verdict-border-peak: rgba(16, 185, 129, 0.72);
+}
+
+.dark .apex-verdict-strong {
+  --verdict-border-peak: rgba(34, 211, 238, 0.76);
+}
+
+.apex-verdict-lean {
+  --verdict-border-peak: rgba(59, 130, 246, 0.68);
+}
+
+.dark .apex-verdict-lean {
+  --verdict-border-peak: rgba(56, 189, 248, 0.72);
+}
+
+.apex-verdict-skip {
+  --verdict-border-peak: rgba(245, 158, 11, 0.7);
+}
+
+.animate-prediction-enter {
+  animation: prediction-card-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: center top;
+}
+
+.animate-verdict-strip-pulse {
+  animation: verdict-strip-pulse 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.apex-prediction-card {
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease;
+}
+
+.apex-prediction-card:hover {
+  transform: translate3d(0, -1px, 0);
+}
+
+@keyframes memory-toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.animate-memory-countdown {
+  animation: memory-toast-countdown 6s linear forwards;
+  transform-origin: left center;
+}
+
+.memory-shortcut-hint {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .memory-shortcut-hint {
+    display: inline-flex;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-prediction-enter,
+  .animate-verdict-strip-pulse,
+  .animate-memory-countdown {
+    animation: none;
+  }
+
+  .apex-prediction-card {
+    transition: none;
+  }
+
+  .apex-prediction-card:hover {
+    transform: none;
+  }
 }

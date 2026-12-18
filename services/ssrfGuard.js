@@ -283,14 +283,35 @@ async function readBoundedText(response, maxBytes = MAX_HTML_BYTES) {
  */
 export async function fetchAndVerifyArticle(rawUrl, expectedTitle = '', timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
   const startedAt = Date.now();
+  const effectiveTimeoutMs = Math.max(1000, Math.min(Number(timeoutMs) || DEFAULT_FETCH_TIMEOUT_MS, 12000));
+  const deadlineMs = startedAt + effectiveTimeoutMs;
   let currentUrl = rawUrl;
 
   try {
     let response = null;
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-      const safeUrl = await validateSafePublicUrl(currentUrl);
+      const remainingBeforeDns = deadlineMs - Date.now();
+      if (remainingBeforeDns <= 250) {
+        throw new Error(`Article fetch timed out after ${effectiveTimeoutMs}ms`);
+      }
+
+      const safeUrl = await Promise.race([
+        validateSafePublicUrl(currentUrl),
+        new Promise((_, reject) =>
+          setTimeout(
+            () => reject(new Error(`DNS/URL check timed out after ${effectiveTimeoutMs}ms`)),
+            Math.min(remainingBeforeDns, 2500),
+          ),
+        ),
+      ]);
+
+      const remainingForFetch = deadlineMs - Date.now();
+      if (remainingForFetch <= 200) {
+        throw new Error(`Article fetch timed out after ${effectiveTimeoutMs}ms`);
+      }
+
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const timer = setTimeout(() => controller.abort(), remainingForFetch);
 
       try {
         response = await fetch(safeUrl, {

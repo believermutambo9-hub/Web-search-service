@@ -37,6 +37,7 @@ interface UniversalSlipDrawerProps {
   onClearStagedLegs: () => void;
   swapPool?: BetSlipLeg[];
   mobileNavVisible?: boolean;
+  onDesktopOpenChange?: (open: boolean) => void;
 }
 
 const CHECKED_STORAGE_KEY = 'apex90_universal_slip_checked_v1';
@@ -90,6 +91,7 @@ export function UniversalSlipDrawer({
   onClearStagedLegs,
   swapPool = [],
   mobileNavVisible = true,
+  onDesktopOpenChange,
 }: UniversalSlipDrawerProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [desktopOpen, setDesktopOpen] = useState<boolean>(() => {
@@ -132,6 +134,7 @@ export function UniversalSlipDrawer({
   const [copiedCode, setCopiedCode] = useState(false);
   const [requestedGenLegs, setRequestedGenLegs] = useState<number>(5);
   const [allowFallbackTier, setAllowFallbackTier] = useState<boolean>(true);
+  const [predictAllLeagues, setPredictAllLeagues] = useState<boolean>(true);
   const [autoGenerating, setAutoGenerating] = useState<boolean>(false);
   const [genMeta, setGenMeta] = useState<{
     coverageStatus: 'FULL' | 'PARTIAL' | 'EMPTY';
@@ -180,7 +183,8 @@ export function UniversalSlipDrawer({
     } catch {
       // ignore storage quota errors
     }
-  }, [desktopOpen]);
+    onDesktopOpenChange?.(desktopOpen);
+  }, [desktopOpen, onDesktopOpenChange]);
 
   useEffect(() => {
     try {
@@ -259,6 +263,20 @@ export function UniversalSlipDrawer({
   const checkedCount = useMemo(
     () => drawerLegs.filter((l) => Boolean(checkedIds[l.id])).length,
     [drawerLegs, checkedIds]
+  );
+
+  const tierCounts = useMemo(
+    () =>
+      stagedLegs.reduce(
+        (acc, l) => {
+          if (l.tier === 'STRICT') acc.STRICT += 1;
+          else if (l.tier === 'FALLBACK') acc.FALLBACK += 1;
+          else if (l.tier === 'BASELINE' || l.lowData) acc.BASELINE += 1;
+          return acc;
+        },
+        { STRICT: 0, FALLBACK: 0, BASELINE: 0 }
+      ),
+    [stagedLegs]
   );
 
   const toggleChecklistItem = (id: string) => {
@@ -450,6 +468,7 @@ export function UniversalSlipDrawer({
 
   const handleAutoGenerate = async (overrides?: {
     allowFallbackTier?: boolean;
+    predictAllLeagues?: boolean;
     expansionStepsHours?: number[];
   }) => {
     requestAbortRef.current?.abort();
@@ -458,6 +477,7 @@ export function UniversalSlipDrawer({
 
     setAutoGenerating(true);
     const effectiveFallback = overrides?.allowFallbackTier ?? allowFallbackTier;
+    const effectiveAllLeagues = overrides?.predictAllLeagues ?? predictAllLeagues;
     const effectiveSteps = overrides?.expansionStepsHours ?? [24, 48, 72, 168];
     try {
       const stakeNum = Number(stakeText);
@@ -472,7 +492,7 @@ export function UniversalSlipDrawer({
           ruleOverrides: {
             allowFallbackTier: effectiveFallback,
             allowPartialSlips: true,
-            predictAllLeagues: true,
+            predictAllLeagues: effectiveAllLeagues,
             expansionStepsHours: effectiveSteps,
           },
         }),
@@ -589,7 +609,7 @@ export function UniversalSlipDrawer({
   };
 
   const renderDrawerBody = (onClose: () => void, isMobileSheet: boolean) => (
-    <div className="flex h-full flex-col bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+    <div className="flex h-full flex-col bg-white text-slate-900 dark:bg-[#101725] dark:text-[#F8FAFC]">
       {isMobileSheet && (
         <div className="flex justify-center pt-2.5 pb-1 shrink-0">
           <div className="h-1 w-10 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden="true" />
@@ -685,19 +705,31 @@ export function UniversalSlipDrawer({
         </div>
 
         {/* Auto-Generate Controls (POST /api/v1/slips/generate) */}
-        <div className="mt-2 flex items-center gap-1.5">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <select
             value={requestedGenLegs}
             onChange={(e) => setRequestedGenLegs(Number(e.target.value))}
             aria-label="Target leg count"
-            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-medium text-slate-800 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-base sm:text-[11px] font-medium text-slate-800 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
           >
-            {[3, 5, 10, 15, 20].map((n) => (
+            {[3, 5, 8, 10, 15, 20].map((n) => (
               <option key={n} value={n}>
                 {n} legs
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            aria-pressed={predictAllLeagues}
+            onClick={() => setPredictAllLeagues((v) => !v)}
+            className={`min-h-[32px] rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+              predictAllLeagues
+                ? 'border-sky-400 bg-sky-50 text-sky-800 dark:border-sky-700 dark:bg-sky-950/50 dark:text-sky-300'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400'
+            }`}
+          >
+            {predictAllLeagues ? 'All Leagues' : 'Tracked Only'}
+          </button>
           <button
             type="button"
             aria-pressed={allowFallbackTier}
@@ -708,7 +740,7 @@ export function UniversalSlipDrawer({
                 : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400'
             }`}
           >
-            {allowFallbackTier ? 'Fallback On' : 'Strict Only'}
+            {allowFallbackTier ? '65%+ Fallback' : 'Strict Only'}
           </button>
           <button
             type="button"
@@ -721,15 +753,15 @@ export function UniversalSlipDrawer({
             ) : (
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            <span>{autoGenerating ? 'Scanning...' : 'Auto-Fill'}</span>
+            <span>{autoGenerating ? 'Scanning...' : 'Generate Slip'}</span>
           </button>
         </div>
 
         {genMeta && (
-          <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+          <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-[#080C14]/70 dark:text-slate-300">
             <div className="flex items-center justify-between gap-2">
               <span
-                className={`font-mono font-bold ${
+                className={`font-mono font-bold tabular-nums ${
                   genMeta.coverageStatus === 'FULL'
                     ? 'text-emerald-700 dark:text-emerald-400'
                     : genMeta.coverageStatus === 'PARTIAL'
@@ -742,22 +774,6 @@ export function UniversalSlipDrawer({
                   ? `${genMeta.requestedWindowHours}h→${genMeta.windowHoursUsed}h`
                   : `${genMeta.windowHoursUsed}h`}
               </span>
-              {genMeta.coverageStatus !== 'FULL' && genMeta.windowHoursUsed < 168 && (
-                <button
-                  type="button"
-                  disabled={autoGenerating}
-                  onClick={() => {
-                    setAllowFallbackTier(true);
-                    void handleAutoGenerate({
-                      allowFallbackTier: true,
-                      expansionStepsHours: [24, 48, 72, 168],
-                    });
-                  }}
-                  className="text-[11px] font-semibold text-emerald-700 underline underline-offset-2 hover:text-emerald-800 disabled:opacity-50 dark:text-emerald-400"
-                >
-                  Widen 7d
-                </button>
-              )}
             </div>
             {genMeta.windowNotice && (
               <div className="mt-1.5 flex items-start gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-2 py-1.5 text-[10px] leading-snug text-sky-900 dark:border-sky-800/80 dark:bg-sky-950/40 dark:text-sky-200">
@@ -770,11 +786,50 @@ export function UniversalSlipDrawer({
                 {genMeta.shortfallReason}
               </p>
             )}
+            {(tierCounts.STRICT > 0 || tierCounts.FALLBACK > 0 || tierCounts.BASELINE > 0) && (
+              <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] tabular-nums">
+                <span className="text-emerald-700 dark:text-emerald-400">Strict:{tierCounts.STRICT}</span>
+                <span className="text-amber-700 dark:text-amber-400">Fallback:{tierCounts.FALLBACK}</span>
+                <span className="text-sky-700 dark:text-sky-400">Baseline:{tierCounts.BASELINE}</span>
+              </div>
+            )}
             {genMeta.diagnostics && (
               <div className="mt-1 font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
                 D:{genMeta.diagnostics.discoveredTotal} · E:{genMeta.diagnostics.upcomingEligible} · L:{genMeta.diagnostics.excludedLiveOrFt} · G:{genMeta.diagnostics.excludedByGate} · Q:{genMeta.diagnostics.quarantined}
               </div>
             )}
+            {genMeta.coverageStatus !== 'FULL' && genMeta.windowHoursUsed < 168 && (
+              <button
+                type="button"
+                disabled={autoGenerating}
+                onClick={() => {
+                  setAllowFallbackTier(true);
+                  void handleAutoGenerate({
+                    allowFallbackTier: true,
+                    expansionStepsHours:
+                      genMeta.windowHoursUsed < 120 ? [24, 48, 72, 120] : [24, 48, 72, 120, 168],
+                  });
+                }}
+                className="mt-2 flex min-h-[34px] w-full items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 text-[11px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 whitespace-nowrap dark:text-[#22C55E]"
+              >
+                {genMeta.windowHoursUsed < 120 ? 'Widen Window to 120h & Retry' : 'Widen to 168h & Retry'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeCode && (
+          <div className="mt-2 flex items-center gap-1.5">
+            <div className="min-w-0 flex-1 rounded-lg border border-dashed border-emerald-500/50 bg-emerald-50/70 px-2.5 py-1.5 font-mono text-[11px] font-bold tracking-wider text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-300">
+              CODE: {activeCode}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCopyCode()}
+              className="min-h-[30px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {copiedCode ? 'Copied!' : 'Copy'}
+            </button>
           </div>
         )}
 
@@ -806,10 +861,18 @@ export function UniversalSlipDrawer({
             const key = buildSwapCandidateKey(leg.homeTeam, leg.awayTeam);
             const mapped = mappedByIndex[key];
             const isChecked = Boolean(checkedIds[leg.id]);
+            const tierAccent =
+              rawStaged?.tier === 'STRICT'
+                ? 'border-l-[3px] border-l-emerald-500 pl-2.5'
+                : rawStaged?.tier === 'FALLBACK'
+                  ? 'border-l-[3px] border-l-amber-500 pl-2.5'
+                  : rawStaged?.tier === 'BASELINE' || rawStaged?.lowData
+                    ? 'border-l-[3px] border-l-sky-500 pl-2.5'
+                    : '';
             return (
               <div
                 key={leg.id}
-                className={`py-3 transition-opacity ${isChecked && checklistMode ? 'opacity-60' : 'opacity-100'}`}
+                className={`py-3 transition-opacity ${tierAccent} ${isChecked && checklistMode ? 'opacity-60' : 'opacity-100'}`}
               >
                 <div className="flex items-start gap-2.5">
                   {checklistMode && (
@@ -855,9 +918,18 @@ export function UniversalSlipDrawer({
                         <span className={`ml-2 font-mono text-[10px] font-bold ${statusClassName(leg.status)}`}>
                           {leg.status}
                         </span>
-                        {(rawStaged?.lowData || rawStaged?.tier === 'BASELINE') && (
-                          <span className="ml-2 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-400">
-                            Baseline · Low data
+                        {rawStaged?.tier && (
+                          <span
+                            className={`ml-2 font-mono text-[10px] font-bold ${
+                              rawStaged.tier === 'STRICT'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : rawStaged.tier === 'FALLBACK'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-sky-700 dark:text-sky-400'
+                            }`}
+                          >
+                            {rawStaged.tier}
+                            {rawStaged.lowData ? ' · LOW DATA' : ''}
                           </span>
                         )}
                       </div>
@@ -926,7 +998,7 @@ export function UniversalSlipDrawer({
               step="10"
               value={stakeText}
               onChange={(e) => setStakeText(e.target.value)}
-              className="w-20 bg-transparent text-right font-mono font-semibold text-slate-950 tabular-nums focus:outline-none dark:text-white"
+              className="w-20 bg-transparent text-right font-mono text-base sm:text-xs font-semibold text-slate-950 tabular-nums focus:outline-none dark:text-white"
             />
           </label>
           <div className="flex flex-col justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-right dark:border-slate-700 dark:bg-slate-900">
@@ -956,11 +1028,11 @@ export function UniversalSlipDrawer({
         </button>
 
         {/* One-Tap Copy & Convert Bar */}
-        <div className="mt-2 grid grid-cols-3 gap-1.5">
+        <div className="mt-2 grid grid-cols-2 gap-1.5">
           <button
             type="button"
             onClick={() => void handleCopyCode()}
-            className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700/80 dark:bg-[#192338] dark:text-slate-100 dark:hover:bg-slate-800"
           >
             {copiedCode ? (
               <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
@@ -972,30 +1044,31 @@ export function UniversalSlipDrawer({
 
           <button
             type="button"
-            onClick={() => void handleCopySlipText()}
-            className="inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            {copiedText ? (
-              <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-            ) : (
-              <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>{copiedText ? 'Copied!' : 'Copy Text'}</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => setChecklistMode((prev) => !prev)}
-            className={`inline-flex min-h-[40px] items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold whitespace-nowrap transition-colors ${
               checklistMode
                 ? 'border-emerald-600 bg-emerald-600 text-white'
-                : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-[#192338] dark:text-slate-100 dark:hover:bg-slate-800'
             }`}
           >
             <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Checklist</span>
           </button>
         </div>
+
+        <button
+          type="button"
+          disabled={drawerLegs.length === 0}
+          onClick={() => void handleCopySlipText()}
+          className="mt-1.5 flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap dark:border-slate-700/80 dark:bg-[#192338] dark:text-slate-100 dark:hover:bg-slate-800"
+        >
+          {copiedText ? (
+            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+          ) : (
+            <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          <span>{copiedText ? 'Copied WhatsApp Slip!' : 'Copy WhatsApp Slip'}</span>
+        </button>
       </div>
     </div>
   );
@@ -1028,7 +1101,7 @@ export function UniversalSlipDrawer({
 
         <aside
           aria-label="Universal Bet Slip panel"
-          className={`fixed right-0 top-[57px] bottom-0 z-30 w-[360px] border-l border-slate-200 shadow-lg transition-transform duration-200 ease-out dark:border-slate-800 ${
+          className={`fixed right-0 top-[57px] bottom-0 z-30 w-[390px] border-l border-slate-200 shadow-xl transition-transform duration-200 ease-out dark:border-[rgba(148,163,184,0.12)] ${
             desktopOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'
           }`}
         >
@@ -1052,12 +1125,11 @@ export function UniversalSlipDrawer({
           <button
             type="button"
             onClick={() => setMobileOpen(true)}
-            style={{
-              bottom: mobileNavVisible
-                ? 'calc(56px + env(safe-area-inset-bottom, 0px))'
-                : 'calc(12px + env(safe-area-inset-bottom, 0px))',
-            }}
-            className="fixed left-3 right-3 z-30 flex min-h-[44px] touch-manipulation items-center justify-between rounded-xl bg-slate-900 px-4 text-white shadow-lg transition-transform active:scale-[0.99] dark:bg-emerald-700"
+            className={`fixed left-3 right-3 z-30 flex min-h-[44px] touch-manipulation items-center justify-between rounded-xl bg-slate-900 px-4 text-white shadow-lg transition-transform active:scale-[0.99] dark:bg-emerald-700 ${
+              mobileNavVisible
+                ? 'bottom-[calc(56px+env(safe-area-inset-bottom,0px))]'
+                : 'bottom-[calc(12px+env(safe-area-inset-bottom,0px))]'
+            }`}
           >
             <div className="flex items-center gap-2 text-xs font-semibold whitespace-nowrap">
               <ReceiptText className="h-4 w-4 text-emerald-400 dark:text-emerald-200" aria-hidden="true" />

@@ -7,10 +7,10 @@
   --apex-cyan: #22d3ee;
   --apex-gold: #facc15;
   --apex-emerald: #10b981;
-  --apex-glass-dark: rgba(17, 24, 36, 0.88);
-  --apex-glass-dark-elevated: rgba(15, 23, 42, 0.92);
-  --apex-glass-light: rgba(255, 255, 255, 0.88);
-  --apex-glass-border-dark: rgba(148, 163, 184, 0.18);
+  --apex-glass-dark: rgba(16, 23, 37, 0.95);
+  --apex-glass-dark-elevated: rgba(8, 12, 20, 0.95);
+  --apex-glass-light: rgba(255, 255, 255, 0.92);
+  --apex-glass-border-dark: rgba(148, 163, 184, 0.12);
   --apex-glass-border-light: rgba(203, 213, 225, 0.85);
 }
 
@@ -23,12 +23,12 @@
 .apex-glass-card {
   position: relative;
   z-index: 1;
-  background-color: rgba(255, 255, 255, 0.94);
+  background-color: rgba(255, 255, 255, 0.96);
   border-color: var(--apex-glass-border-light);
 }
 
 .dark .apex-glass-card {
-  background-color: rgba(15, 23, 42, 0.92);
+  background-color: rgba(16, 23, 37, 0.95);
   border-color: var(--apex-glass-border-dark);
 }
 
@@ -36,24 +36,24 @@
   position: relative;
   z-index: 20;
   background-color: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
 .dark .apex-glass-bar {
-  background-color: rgba(15, 23, 42, 0.92);
+  background-color: rgba(8, 12, 20, 0.94);
   border-color: var(--apex-glass-border-dark);
 }
 
 .apex-glass-subtle {
   position: relative;
   z-index: 1;
-  background-color: rgba(248, 250, 252, 0.9);
+  background-color: rgba(248, 250, 252, 0.92);
 }
 
 .dark .apex-glass-subtle {
-  background-color: rgba(17, 24, 36, 0.9);
-  border-color: rgba(148, 163, 184, 0.16);
+  background-color: rgba(25, 35, 56, 0.78);
+  border-color: rgba(148, 163, 184, 0.12);
 }
 
 /* Subtle Stadium Scan Grid & Pitch Perspective Layer */

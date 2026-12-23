@@ -485,6 +485,8 @@ export interface BetSlipLeg {
     homeMatches: number;
     awayMatches: number;
     h2hMeetings: number;
+    homeWeightedMatches?: number;
+    awayWeightedMatches?: number;
   };
   expectedGoals?: {
     home: number;

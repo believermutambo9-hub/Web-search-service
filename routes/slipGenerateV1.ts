@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { Router, type Request, type Response } from "express";
 import type { Pool } from "pg";
 import {
@@ -8,6 +9,17 @@ import {
   type CanonicalMarketKey,
 } from "../services/apex90Rules.config.ts";
 import { assembleSlip, type CandidateFixture } from "../services/assembleSlip.ts";
+import {
+  enrichCandidatesWithDeepSearch,
+  ensureDeepSearchCacheTable,
+  type ScoredFixtureResult,
+} from "../services/deepSearchCache.ts";
+import {
+  createDefaultSearchAdapters,
+  type DeepSearchReport,
+  type SearchProviderAdapter,
+} from "../services/deepSearchFixture.ts";
+import { ensureMemoryReady, getDb } from "../services/memoryService.js";
 import { generateHighConfidenceSlip } from "../services/slipBuilderService.js";
 import {
   inferCanonicalMarketKeyClient,
@@ -196,11 +208,34 @@ export function createApex90LiveFixtureProvider(): FixtureProvider {
   };
 }
 
+export interface SlipGenerateDeepSearchOptions {
+  enabled?: boolean;
+  getSqliteDb?: () => DatabaseSync | null;
+  adapters?: SearchProviderAdapter[];
+  concurrency?: number;
+  timeoutMs?: number;
+  maxFixturesToSearch?: number;
+}
+
+const DEFAULT_MAX_DEEP_SEARCH_FIXTURES = 12;
+
 export function createSlipGenerateRouter(
   db: Pool,
-  fixtures: FixtureProvider
+  fixtures: FixtureProvider,
+  deepSearchOptions: SlipGenerateDeepSearchOptions = {}
 ): Router {
   const router = Router();
+  const resolveSqliteDb =
+    deepSearchOptions.getSqliteDb ??
+    (() => {
+      try {
+        ensureMemoryReady();
+        return getDb() as unknown as DatabaseSync | null;
+      } catch {
+        return null;
+      }
+    });
+  const defaultAdapters = deepSearchOptions.adapters ?? createDefaultSearchAdapters();
 
   // POST /api/v1/slips/generate
   router.post("/generate", async (req: Request, res: Response) => {
@@ -210,12 +245,14 @@ export function createSlipGenerateRouter(
       leagueIds,
       ruleOverrides,
       persistCode = true,
+      deepSearch = deepSearchOptions.enabled !== false,
     } = (req.body ?? {}) as {
       requestedLegs?: number;
       stakeAmount?: number | null;
       leagueIds?: string[];
       ruleOverrides?: RuleOverrides;
       persistCode?: boolean;
+      deepSearch?: boolean;
     };
 
     const parsedLegs = Number(requestedLegs);
@@ -248,7 +285,90 @@ export function createSlipGenerateRouter(
       return res.status(502).json({ error: "Upstream fixture feed error" });
     }
 
-    const slip = assembleSlip(candidates, {
+    // Run cached multi-source deep search on upcoming candidates (graceful fallback if DB/network unavailable)
+    let effectiveCandidates = candidates;
+    let deepSearchSummary: {
+      enabled: boolean;
+      enrichedCount: number;
+      cacheHits: number;
+      avgEvidenceScore: number | null;
+      providersUsed: string[];
+      byMatchId: Record<
+        string,
+        {
+          evidenceScore: number;
+          evidenceWeight: number;
+          sourcesChecked: number;
+          snippetCount: number;
+          fromCache: boolean;
+          signals: DeepSearchReport["signals"];
+          searchedAtUtc: string;
+        }
+      >;
+    } = {
+      enabled: Boolean(deepSearch),
+      enrichedCount: 0,
+      cacheHits: 0,
+      avgEvidenceScore: null,
+      providersUsed: defaultAdapters.map((a) => a.name),
+      byMatchId: {},
+    };
+
+    if (deepSearch && candidates.length > 0 && defaultAdapters.length > 0) {
+      const sqliteDb = resolveSqliteDb();
+      if (sqliteDb) {
+        try {
+          ensureDeepSearchCacheTable(sqliteDb);
+          const cap = Math.max(
+            1,
+            Math.min(40, deepSearchOptions.maxFixturesToSearch ?? DEFAULT_MAX_DEEP_SEARCH_FIXTURES)
+          );
+          const toEnrich = candidates.slice(0, cap);
+          const remainder = candidates.slice(cap);
+
+          const enriched: ScoredFixtureResult[] = await enrichCandidatesWithDeepSearch(
+            sqliteDb,
+            toEnrich,
+            defaultAdapters,
+            {
+              concurrency: deepSearchOptions.concurrency ?? 4,
+              timeoutMs: deepSearchOptions.timeoutMs ?? 6000,
+              defaultTtlMinutes: Math.min(90, Math.max(15, rules.grounding.maxStaleMinutes - 5)),
+            }
+          );
+
+          effectiveCandidates = [...enriched.map((e) => e.fixture), ...remainder];
+          const cacheHits = enriched.filter((e) => e.fromCache).length;
+          const totalScore = enriched.reduce((sum, e) => sum + e.report.evidenceScore, 0);
+          const byMatchId: typeof deepSearchSummary.byMatchId = {};
+          for (const item of enriched) {
+            byMatchId[item.report.canonicalMatchId] = {
+              evidenceScore: item.report.evidenceScore,
+              evidenceWeight: item.evidenceWeight,
+              sourcesChecked: item.report.sourcesChecked,
+              snippetCount: item.report.snippets.length,
+              fromCache: item.fromCache,
+              signals: item.report.signals,
+              searchedAtUtc: item.report.searchedAtUtc,
+            };
+          }
+
+          deepSearchSummary = {
+            enabled: true,
+            enrichedCount: enriched.length,
+            cacheHits,
+            avgEvidenceScore:
+              enriched.length > 0 ? Number((totalScore / enriched.length).toFixed(1)) : null,
+            providersUsed: defaultAdapters.map((a) => a.name),
+            byMatchId,
+          };
+        } catch (err) {
+          console.warn("Deep fixture search skipped after error:", err);
+        }
+      }
+    }
+
+    const slip = assembleSlip(effectiveCandidates, {
       requestedLegs: parsedLegs,
       rules,
       nowUtc: new Date(),
@@ -279,6 +399,7 @@ export function createSlipGenerateRouter(
         baselineOdds,
         stakeAmount: safeStake,
         upstreamDiagnostics,
+        deepSearch: deepSearchSummary,
         ...slip,
       });
     }
@@ -321,6 +442,7 @@ export function createSlipGenerateRouter(
           createdAtUtc: row.created_at_utc,
           expiresAtUtc: row.expires_at_utc,
           upstreamDiagnostics,
+          deepSearch: deepSearchSummary,
           ...slip,
         });
       } catch (err: unknown) {

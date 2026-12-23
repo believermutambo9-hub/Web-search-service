@@ -487,6 +487,7 @@ function readScreenshotFile(file: File): Promise<PendingScreenshotAttachment> {
 export default function App() {
   const initialDraft = loadDraftState();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('chat');
+  const [desktopSlipOpen, setDesktopSlipOpen] = useState<boolean>(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [drawerSection, setDrawerSection] = useState<ToolsDrawerSection>('workspace');
 
@@ -2040,13 +2041,14 @@ export default function App() {
 
       {/* Main Content */}
       <main
-        className={`apex-app-shell flex-1 flex flex-col min-h-0 px-safe ${
-          activeTab !== 'chat' || messages.length === 0 ? 'pb-16 sm:pb-0' : ''
-        }`}
+        className={`apex-app-shell flex-1 flex flex-col min-h-0 px-safe transition-[padding] duration-200 ease-out ${
+          desktopSlipOpen ? 'lg:pr-[390px]' : ''
+        } ${activeTab !== 'chat' || messages.length === 0 ? 'pb-16 sm:pb-0' : ''}`}
       >
         {activeTab === 'slips' && (
           <BetSlipView
             onInspectMatch={handlePredictMatch}
+            onOpenLive={() => setActiveTab('live')}
             initialTargetMarket={selectedCatalogMarketName}
             stagedZmwLegs={stagedZmwLegs}
             onUpdateStagedZmwLegs={setStagedZmwLegs}
@@ -3980,6 +3982,7 @@ export default function App() {
         onClearStagedLegs={() => setStagedZmwLegs([])}
         swapPool={slipSwapPool}
         mobileNavVisible={activeTab !== 'chat' || messages.length === 0}
+        onDesktopOpenChange={setDesktopSlipOpen}
       />
       <SettlementAlertToast
         onOpenArchive={() => setActiveTab('archive')}

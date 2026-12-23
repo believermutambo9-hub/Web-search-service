@@ -10,6 +10,8 @@ import {
   Hash,
   Info,
   Layers,
+  LayoutGrid,
+  List,
   Plus,
   RefreshCw,
   Search,
@@ -27,10 +29,12 @@ import type {
 import { copyTextWithFallback } from '../lib/slipConvert';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
 import { MarketCatalogBrowser } from './MarketCatalogBrowser';
+import { MatchFeedGrid, type MatchFeedItem } from './MatchFeedGrid';
 import { ZmwBankrollTracker } from './ZmwBankrollTracker';
 
 interface BetSlipViewProps {
   onInspectMatch?: (homeTeam: string, awayTeam: string, competition?: string) => void;
+  onOpenLive?: () => void;
   initialTargetMarket?: string | null;
   stagedZmwLegs?: StagedZmwLeg[];
   onUpdateStagedZmwLegs?: (legs: StagedZmwLeg[]) => void;
@@ -78,11 +82,11 @@ const WINDOW_HOURS_OPTIONS = [
   { value: 24, label: '24h Window' },
   { value: 48, label: '48h Window' },
   { value: 72, label: '72h Window' },
-  { value: 96, label: '96h Window' },
+  { value: 120, label: '120h Window' },
   { value: 168, label: '7d Window (168h)' },
 ];
 
-const SLIP_SIZE_PRESETS = [3, 5, 10, 15, 20];
+const SLIP_SIZE_PRESETS = [3, 5, 8, 10, 15];
 
 function formatKickoffCompact(utcStr: string): string {
   return formatZambiaDateTimeCAT(utcStr);
@@ -127,6 +131,7 @@ function buildCopyText(slip: BetSlipResponse): string {
 
 export function BetSlipView({
   onInspectMatch,
+  onOpenLive,
   initialTargetMarket = null,
   stagedZmwLegs,
   onUpdateStagedZmwLegs,
@@ -154,6 +159,7 @@ export function BetSlipView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
   const [trackedSlips, setTrackedSlips] = useState<TrackedSlipGroup[]>([]);
+  const [legsViewMode, setLegsViewMode] = useState<'list' | 'grid'>('grid');
   const [resultsDate, setResultsDate] = useState<string>('');
   const [settlingSlips, setSettlingSlips] = useState<boolean>(false);
 
@@ -692,7 +698,7 @@ export function BetSlipView({
 
   return (
     <div className="flex-1 px-4 py-5 sm:px-6 sm:py-6">
-      <div className="mx-auto w-full max-w-4xl space-y-5">
+      <div className="mx-auto w-full max-w-6xl space-y-5">
         <ZmwBankrollTracker
           stagedLegs={activeStagedLegs}
           onUpdateStagedLegs={handleUpdateStaged}
@@ -1163,6 +1169,8 @@ export function BetSlipView({
                       selection: leg.selection,
                       certaintyScore: leg.certaintyScore,
                       odds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(2)),
+                      tier: leg.below_threshold || leg.gate_tier === 'RELAXED' ? 'FALLBACK' : 'STRICT',
+                      lowData: false,
                       source: 'slip_builder',
                     }));
                     handleUpdateStaged(converted);
@@ -1172,9 +1180,134 @@ export function BetSlipView({
                   <Wallet className="h-3 w-3" aria-hidden="true" />
                   Stage in ZMW Tracker
                 </button>
+                <div
+                  role="group"
+                  aria-label="Slip layout view"
+                  className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={legsViewMode === 'list'}
+                    onClick={() => setLegsViewMode('list')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      legsViewMode === 'list'
+                        ? 'bg-white text-slate-950 shadow-xs dark:bg-slate-950 dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    <List className="h-3 w-3" aria-hidden="true" />
+                    List
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={legsViewMode === 'grid'}
+                    onClick={() => setLegsViewMode('grid')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      legsViewMode === 'grid'
+                        ? 'bg-white text-slate-950 shadow-xs dark:bg-slate-950 dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    <LayoutGrid className="h-3 w-3" aria-hidden="true" />
+                    Cards
+                  </button>
+                </div>
               </div>
             </div>
 
+            {legsViewMode === 'grid' ? (
+              <MatchFeedGrid
+                loading={loading}
+                timezone={slip.timezone || 'Africa/Lusaka'}
+                windowHours={windowHours}
+                onWindowChange={(hrs) => {
+                  setWindowHours(hrs);
+                  void generateSlip({ windowHours: hrs, bypassCache: true });
+                }}
+                onOpenLive={onOpenLive}
+                selectedLegIds={activeStagedLegs.map((item) => item.id)}
+                matches={[
+                  ...slip.legs.map((leg): MatchFeedItem => {
+                    const id = `${leg.homeTeam}-${leg.awayTeam}-${leg.market}-${leg.selection}`
+                      .toLowerCase()
+                      .replace(/[^a-z0-9]+/g, '-');
+                    const weighted = Math.min(
+                      10,
+                      Math.max(
+                        0,
+                        Math.min(
+                          leg.sampleDepth?.homeWeightedMatches ?? 0,
+                          leg.sampleDepth?.awayWeightedMatches ?? 0
+                        )
+                      )
+                    );
+                    const tier =
+                      leg.below_threshold || leg.gate_tier === 'RELAXED' ? 'FALLBACK' : 'STRICT';
+                    return {
+                      id,
+                      canonicalMatchId: String(leg.matchId),
+                      homeTeam: leg.homeTeam,
+                      awayTeam: leg.awayTeam,
+                      competition: leg.competition,
+                      kickoffUtc: leg.kickoffUtc,
+                      marketKey: leg.market,
+                      selectionKey: leg.selection,
+                      referenceOdds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(2)),
+                      certaintyPct: Number(leg.certaintyScore || 0),
+                      weightedScore: Number(weighted.toFixed(1)),
+                      tier,
+                      lowData: false,
+                      status: 'NS',
+                    };
+                  }),
+                  ...(Array.isArray(slip.abstained_legs)
+                    ? slip.abstained_legs.map((ab, idx): MatchFeedItem => {
+                        const id = `baseline-${idx}-${ab.homeTeam}-${ab.awayTeam}`
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '-');
+                        return {
+                          id,
+                          homeTeam: ab.homeTeam,
+                          awayTeam: ab.awayTeam,
+                          competition: ab.competition,
+                          kickoffUtc: ab.kickoffUtc,
+                          marketKey: '1X2',
+                          selectionKey: 'HOME',
+                          referenceOdds: 1.01,
+                          certaintyPct: 50,
+                          weightedScore: 4.0,
+                          tier: 'BASELINE',
+                          lowData: true,
+                          status: 'NS',
+                        };
+                      })
+                    : []),
+                ]}
+                onAddLeg={(leg, id) => {
+                  if (activeStagedLegs.some((item) => item.id === id)) return;
+                  handleUpdateStaged([
+                    ...activeStagedLegs,
+                    {
+                      id,
+                      homeTeam: leg.homeTeam,
+                      awayTeam: leg.awayTeam,
+                      competition: leg.competition,
+                      matchDateCat: leg.kickoffUtc,
+                      market: leg.marketKey,
+                      selection: leg.selectionKey,
+                      certaintyScore: leg.certaintyPct,
+                      odds: leg.referenceOdds,
+                      tier: leg.tier,
+                      lowData: Boolean(leg.lowData),
+                      source: 'slip_builder',
+                    },
+                  ]);
+                }}
+                onRemoveLeg={(id) => {
+                  handleUpdateStaged(activeStagedLegs.filter((item) => item.id !== id));
+                }}
+              />
+            ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {slip.legs.map((leg) => (
                 <div
@@ -1251,6 +1384,8 @@ export function BetSlipView({
                               selection: leg.selection,
                               certaintyScore: leg.certaintyScore,
                               odds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(4)),
+                              tier: leg.below_threshold || leg.gate_tier === 'RELAXED' ? 'FALLBACK' : 'STRICT',
+                              lowData: false,
                               source: 'slip_builder',
                             },
                           ]);
@@ -1302,6 +1437,7 @@ export function BetSlipView({
                 </div>
               ))}
             </div>
+            )}
           </section>
         )}
 

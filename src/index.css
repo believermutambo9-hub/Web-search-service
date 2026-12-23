@@ -6,6 +6,14 @@
     --font-display: "Barlow Condensed", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
     --font-body: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --apex-bg: #080c14;
+    --apex-surface: #101725;
+    --apex-elevated: #192338;
+    --apex-border-dark: rgba(148, 163, 184, 0.12);
+    --apex-strict: #22c55e;
+    --apex-fallback: #f59e0b;
+    --apex-baseline: #38bdf8;
+    --apex-danger: #ef4444;
   }
 
   html,
@@ -29,8 +37,8 @@
   }
 
   html.dark {
-    background-color: #060a12;
-    color: #f1f5f9;
+    background-color: #080c14;
+    color: #f8fafc;
   }
 
   code,

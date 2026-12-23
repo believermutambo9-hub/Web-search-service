@@ -35,6 +35,7 @@ import {
   appendChatSessionTurns,
   getMemoryStats,
   getResultsSummaryByDate,
+  getTeamCrest,
   getTeamHistoricalMatches,
   logPredictionToMemory,
   resolveCanonicalTeamDisplayName,
@@ -358,6 +359,8 @@ function buildPredictionCardFromVerdict(
     homeTeam: {
       name: hTeam,
       short: makeTeamShort(hTeam),
+      teamId: verdict.homeTeamId ?? getTeamCrest({ teamName: hTeam }).team_id ?? null,
+      crestUrl: verdict.homeCrestUrl ?? getTeamCrest({ teamName: hTeam }).crest_url ?? null,
       form: buildFormArray(homeHist),
       elo: verdict.elo?.homeElo,
       eloDelta5: verdict.elo?.homeDelta5,
@@ -365,10 +368,16 @@ function buildPredictionCardFromVerdict(
     awayTeam: {
       name: aTeam,
       short: makeTeamShort(aTeam),
+      teamId: verdict.awayTeamId ?? getTeamCrest({ teamName: aTeam }).team_id ?? null,
+      crestUrl: verdict.awayCrestUrl ?? getTeamCrest({ teamName: aTeam }).crest_url ?? null,
       form: buildFormArray(awayHist),
       elo: verdict.elo?.awayElo,
       eloDelta5: verdict.elo?.awayDelta5,
     },
+    dataSource: verdict.data_source || (checkStatus?.sources?.footballApi?.provider ?? 'sqlite'),
+    fetchedAt: verdict.fetched_at || checkStatus?.checkedAtUtc || null,
+    dataStatus: verdict.dataStatus || (isCompleteCheck ? 'OK' : 'UNVERIFIED'),
+    verdictAction: effectivePredictable ? 'PICK' : 'PASS',
     elo: verdict.elo,
     scoutMetrics: verdict.scoutMetrics,
     probabilities: {
@@ -1415,11 +1424,19 @@ export function buildPredictionPayloadFromTwoStage(twoStage) {
       : twoStage?.diagnosticReport
     : stage2?.skipReason || baseVerdict.skipReason || null;
 
+  const dataStatus = twoStage?.dataStatus || stage1?.dataStatus || (isCompleteCheck ? 'OK' : 'UNVERIFIED');
   const verdict = {
     ...baseVerdict,
-    predictable,
+    homeTeamId: twoStage?.homeTeamId ?? stage1?.homeTeamId ?? null,
+    awayTeamId: twoStage?.awayTeamId ?? stage1?.awayTeamId ?? null,
+    homeCrestUrl: twoStage?.homeCrestUrl ?? stage1?.homeCrestUrl ?? null,
+    awayCrestUrl: twoStage?.awayCrestUrl ?? stage1?.awayCrestUrl ?? null,
+    data_source: twoStage?.data_source ?? stage1?.data_source ?? 'none',
+    fetched_at: twoStage?.fetched_at ?? stage1?.fetched_at ?? null,
+    dataStatus,
+    predictable: predictable && dataStatus === 'OK',
     topPick:
-      predictable && singleOutcome
+      predictable && dataStatus === 'OK' && singleOutcome
         ? {
             market: singleOutcome.market,
             selection: singleOutcome.selection,
@@ -1427,11 +1444,14 @@ export function buildPredictionPayloadFromTwoStage(twoStage) {
           }
         : null,
     skipReason,
-    verdictHeadline: !isCompleteCheck
-      ? `⛔ PREDICTION BLOCKED — 4-Check Verification Failed (${hName} vs ${aName})`
-      : predictable && singleOutcome
-        ? `✅ PREDICTABLE (Certainty: ${stage1?.quantitative?.calibratedCertainty ?? baseVerdict.certaintyScore}%) — ${hName} vs ${aName}`
-        : `⛔ NOT PREDICTABLE — ${hName} vs ${aName}`,
+    verdictHeadline:
+      dataStatus === 'NO_DATA' || dataStatus === 'UNVERIFIED'
+        ? `⛔ PASS (${dataStatus}) — ${hName} vs ${aName}`
+        : !isCompleteCheck
+          ? `⛔ PREDICTION BLOCKED — 4-Check Verification Failed (${hName} vs ${aName})`
+          : predictable && singleOutcome
+            ? `✅ PREDICTABLE (Certainty: ${stage1?.quantitative?.calibratedCertainty ?? baseVerdict.certaintyScore}%) — ${hName} vs ${aName}`
+            : `⛔ NOT PREDICTABLE — ${hName} vs ${aName}`,
     sources: stage1?.sources || baseVerdict.sources || [],
   };
 

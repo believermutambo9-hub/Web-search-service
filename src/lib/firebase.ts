@@ -11,20 +11,40 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 
+const DEFAULT_FIRESTORE_DATABASE_ID =
+  'ai-studio-veritassearchcha-3fd61ebc-d722-478f-b79f-501f532aeff0';
+const databaseId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  DEFAULT_FIRESTORE_DATABASE_ID;
+
 let dbInstance: Firestore;
 try {
   dbInstance = initializeFirestore(
     app,
     { experimentalForceLongPolling: true },
-    firebaseConfig.firestoreDatabaseId,
+    databaseId,
   );
 } catch {
-  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  dbInstance = getFirestore(app, databaseId);
 }
 
 export const db = dbInstance;
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
+
+export const GOOGLE_WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/tasks.readonly',
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/spreadsheets.readonly',
+] as const;
+
+for (const scope of GOOGLE_WORKSPACE_SCOPES) {
+  googleAuthProvider.addScope(scope);
+}
 
 export enum OperationType {
   CREATE = 'create',

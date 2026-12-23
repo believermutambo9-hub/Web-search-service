@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { BarChart3, CheckCircle2, Database, Layers, Sparkles } from 'lucide-react';
+import { BarChart3, CheckCircle2, Database, Globe2, Layers, Sparkles } from 'lucide-react';
+import { GlobalArchiveView } from './GlobalArchiveView';
 import { HistoricalCoveragePanel } from './HistoricalCoveragePanel';
 import { LedgerDashboardView } from './LedgerDashboardView';
 import { SettlementAlertsToggle } from './SettlementAlertToast';
 import { VerifiedArchivePanel } from './VerifiedArchivePanel';
 
-type ArchiveSubTab = 'verified' | 'calibration' | 'history';
+type ArchiveSubTab = 'verified' | 'calibration' | 'history' | 'global';
 
 interface ArchiveHubViewProps {
   onOpenPredict?: () => void;
@@ -35,6 +36,12 @@ const ARCHIVE_TABS: Array<{
     label: 'League History Data',
     description: 'SQLite league coverage & CSV import',
     icon: Database,
+  },
+  {
+    id: 'global',
+    label: 'Global Archive',
+    description: 'PostgreSQL matches, H2H, quotas & sync',
+    icon: Globe2,
   },
 ];
 
@@ -82,7 +89,7 @@ export function ArchiveHubView({ onOpenPredict, onOpenSlips }: ArchiveHubViewPro
           </div>
 
           {/* Sub-Navigation */}
-          <div className="mt-4 grid grid-cols-1 gap-1.5 rounded-lg bg-slate-100 p-1 sm:grid-cols-3 dark:bg-slate-800/80">
+          <div className="mt-4 grid grid-cols-1 gap-1.5 rounded-lg bg-slate-100 p-1 sm:grid-cols-2 lg:grid-cols-4 dark:bg-slate-800/80">
             {ARCHIVE_TABS.map((tab) => {
               const Icon = tab.icon;
               const isActive = subTab === tab.id;
@@ -125,6 +132,8 @@ export function ArchiveHubView({ onOpenPredict, onOpenSlips }: ArchiveHubViewPro
         )}
 
         {subTab === 'history' && <HistoricalCoveragePanel active={subTab === 'history'} />}
+
+        {subTab === 'global' && <GlobalArchiveView active={subTab === 'global'} />}
       </div>
     </div>
   );

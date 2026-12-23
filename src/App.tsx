@@ -15,6 +15,7 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  FileSpreadsheet,
   ImagePlus,
   Layers,
   LayoutGrid,
@@ -30,6 +31,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Terminal,
   Trash2,
   Trophy,
   Upload,
@@ -56,6 +58,10 @@ import { SearchTesterView } from './components/SearchTesterView';
 import { SettlementAlertToast } from './components/SettlementAlertToast';
 import { SmartMatchView } from './components/SmartMatchView';
 import { SourceCards } from './components/SourceCards';
+import { UniversalSlipDrawer } from './components/UniversalSlipDrawer';
+import { SplitTerminalDashboard } from './components/SplitTerminalDashboard';
+import { TeamCrest } from './components/TeamCrest';
+import { WorkspaceHubView } from './components/WorkspaceHubView';
 import { useAuth } from './contexts/AuthContext';
 import {
   ensureUserProfile,
@@ -100,12 +106,14 @@ type WorkspaceTab =
   | 'live'
   | 'archive'
   | 'markets'
+  | 'terminal'
   | 'smart-match'
   | 'ledger'
   | 'tester'
   | 'news'
   | 'brain'
-  | 'contract';
+  | 'contract'
+  | 'workspace';
 type ToolsDrawerSection = 'workspace' | 'companion' | 'filters';
 type RailView = 'standings' | 'saved' | 'trace';
 
@@ -154,45 +162,6 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null 
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
-const FALLBACK_UPCOMING: FixtureItem[] = [
-  {
-    competition: 'Premier League',
-    utcDate: '',
-    status: 'Upcoming',
-    homeTeam: 'Arsenal',
-    awayTeam: 'Chelsea',
-    score: null,
-    provider: 'featured',
-  },
-  {
-    competition: 'La Liga',
-    utcDate: '',
-    status: 'Upcoming',
-    homeTeam: 'Real Madrid',
-    awayTeam: 'Barcelona',
-    score: null,
-    provider: 'featured',
-  },
-  {
-    competition: 'Premier League',
-    utcDate: '',
-    status: 'Upcoming',
-    homeTeam: 'Liverpool',
-    awayTeam: 'Manchester City',
-    score: null,
-    provider: 'featured',
-  },
-  {
-    competition: 'Bundesliga',
-    utcDate: '',
-    status: 'Upcoming',
-    homeTeam: 'Bayern Munich',
-    awayTeam: 'Borussia Dortmund',
-    score: null,
-    provider: 'featured',
-  },
-];
-
 const LEAGUE_OPTIONS = [
   'Auto-Detect',
   'Zambia Super League',
@@ -231,7 +200,9 @@ const WORKSPACE_VIEWS: {
   { id: 'chat', label: 'Predict', description: 'Screenshot & single-match 4-check AI', icon: Sparkles },
   { id: 'slips', label: 'Slips & ZMW', description: '5/10-game slips & ZMW bankroll ROI', icon: Layers },
   { id: 'live', label: 'Live Tracker', description: 'In-play scores, stats & watch links', icon: Activity },
+  { id: 'terminal', label: 'Split Terminal', description: 'Live SSE validation & edge engine', icon: Terminal },
   { id: 'archive', label: 'Archive & History', description: 'Verified picks, calibration & league data', icon: Archive },
+  { id: 'workspace', label: 'Tasks & Sheets', description: 'Google Tasks checklists & Sheets sync', icon: FileSpreadsheet },
   { id: 'markets', label: 'Markets (220)', description: 'Browse all 7 market categories', icon: LayoutGrid, devOnly: true },
   { id: 'tester', label: 'Live Slate', description: 'Matchday fixtures & search', icon: Calendar, devOnly: true },
   { id: 'news', label: 'Football News', description: 'Injuries, lineups & news', icon: Newspaper, devOnly: true },
@@ -241,11 +212,13 @@ const WORKSPACE_VIEWS: {
   { id: 'contract', label: 'API & Tools', description: 'Tool contracts & status', icon: Code2, devOnly: true },
 ];
 
-const PRIMARY_NAV_TABS: Array<{ id: 'chat' | 'slips' | 'live' | 'archive'; label: string; icon: typeof Sparkles }> = [
+const PRIMARY_NAV_TABS: Array<{ id: 'chat' | 'slips' | 'live' | 'terminal' | 'archive' | 'workspace'; label: string; icon: typeof Sparkles }> = [
   { id: 'chat', label: 'Predict', icon: Sparkles },
   { id: 'slips', label: 'Slips', icon: Layers },
   { id: 'live', label: 'Live', icon: Activity },
+  { id: 'terminal', label: 'Terminal', icon: Terminal },
   { id: 'archive', label: 'Archive', icon: Archive },
+  { id: 'workspace', label: 'Workspace', icon: FileSpreadsheet },
 ];
 
 function loadInitialStagedZmwLegs(): StagedZmwLeg[] {
@@ -399,6 +372,79 @@ function normalizeClientScreenshotMime(file: File): string {
   return '';
 }
 
+function optimizeLargeImageForOcr(
+  rawDataUrl: string,
+  mimeType: string,
+  originalBytes: number,
+): Promise<{ dataUrl: string; base64Data: string; mimeType: string; byteSize: number }> {
+  const fallback = () => {
+    const commaIdx = rawDataUrl.indexOf(',');
+    const base64Data = commaIdx >= 0 ? rawDataUrl.slice(commaIdx + 1) : rawDataUrl;
+    return {
+      dataUrl: rawDataUrl.startsWith('data:image/') ? rawDataUrl : `data:${mimeType};base64,${base64Data}`,
+      base64Data,
+      mimeType,
+      byteSize: originalBytes,
+    };
+  };
+
+  if (
+    originalBytes < 1024 * 1024 ||
+    mimeType === 'image/heic' ||
+    typeof document === 'undefined' ||
+    typeof Image === 'undefined'
+  ) {
+    return Promise.resolve(fallback());
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxEdge = 1600;
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h || (Math.max(w, h) <= maxEdge && originalBytes < 2 * 1024 * 1024)) {
+          resolve(fallback());
+          return;
+        }
+        const scale = Math.min(1, maxEdge / Math.max(w, h));
+        const targetW = Math.max(1, Math.round(w * scale));
+        const targetH = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(fallback());
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const compressed = canvas.toDataURL('image/jpeg', 0.88);
+        const commaIdx = compressed.indexOf(',');
+        const b64 = commaIdx >= 0 ? compressed.slice(commaIdx + 1) : '';
+        const approxBytes = Math.round((b64.length * 3) / 4);
+        if (b64 && approxBytes > 0 && approxBytes < originalBytes) {
+          resolve({
+            dataUrl: compressed,
+            base64Data: b64,
+            mimeType: 'image/jpeg',
+            byteSize: approxBytes,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to original image bytes
+      }
+      resolve(fallback());
+    };
+    img.onerror = () => resolve(fallback());
+    img.src = rawDataUrl;
+  });
+}
+
 function readScreenshotFile(file: File): Promise<PendingScreenshotAttachment> {
   return new Promise((resolve, reject) => {
     const mimeType = normalizeClientScreenshotMime(file);
@@ -424,15 +470,14 @@ function readScreenshotFile(file: File): Promise<PendingScreenshotAttachment> {
         reject(new Error('Unable to decode screenshot base64 payload.'));
         return;
       }
-      const base64Data = result.slice(commaIdx + 1);
-      const safePreview =
-        result.startsWith('data:image/') ? result : `data:${mimeType};base64,${base64Data}`;
-      resolve({
-        previewUrl: safePreview,
-        base64Data,
-        mimeType,
-        fileName: file.name || `screenshot-${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
-        byteSize: file.size,
+      void optimizeLargeImageForOcr(result, mimeType, file.size).then((opt) => {
+        resolve({
+          previewUrl: opt.dataUrl,
+          base64Data: opt.base64Data,
+          mimeType: opt.mimeType,
+          fileName: file.name || `screenshot-${Date.now()}.${opt.mimeType.split('/')[1] || 'png'}`,
+          byteSize: opt.byteSize,
+        });
       });
     };
     reader.readAsDataURL(file);
@@ -465,6 +510,7 @@ export default function App() {
   );
   const [liveFixtures, setLiveFixtures] = useState<FixtureItem[]>([]);
   const [slateLoading, setSlateLoading] = useState(true);
+  const [slateStatus, setSlateStatus] = useState<'OK' | 'UNVERIFIED' | 'NO_DATA' | null>(null);
   const [slateFilter, setSlateFilter] = useState<string>('sort:kickoff');
 
   const [chatSessionId, setChatSessionId] = useState<string>(
@@ -529,6 +575,7 @@ export default function App() {
 
   const [firestoreSavedCount, setFirestoreSavedCount] = useState<number | null>(null);
   const [stagedZmwLegs, setStagedZmwLegs] = useState<StagedZmwLeg[]>(() => loadInitialStagedZmwLegs());
+  const [slipSwapPool, setSlipSwapPool] = useState<import('./types/chat').BetSlipLeg[]>([]);
   const [showDevTools, setShowDevTools] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.localStorage.getItem('apex90_show_dev_tools') === 'true';
@@ -576,7 +623,7 @@ export default function App() {
     saveDraftState({
       input,
       selectedCatalogMarketName,
-      pendingScreenshot,
+      pendingScreenshots: pendingScreenshot ? [pendingScreenshot] : [],
     });
   }, [input, pendingScreenshot, selectedCatalogMarketName]);
 
@@ -667,16 +714,27 @@ export default function App() {
         `/api/football/upcoming?limit=24${forceRefresh ? '&refresh=true' : ''}`,
       );
       if (res.ok) {
-        const data = (await res.json()) as { ok?: boolean; fixtures?: FixtureItem[] };
-        if (Array.isArray(data.fixtures) && data.fixtures.length > 0) {
-          setSlateFixtures(data.fixtures);
-          saveUpcomingSlateCache(data.fixtures);
+        const data = (await res.json()) as {
+          ok?: boolean;
+          status?: 'OK' | 'UNVERIFIED' | 'NO_DATA';
+          fixtures?: FixtureItem[];
+        };
+        const rows = Array.isArray(data.fixtures) ? data.fixtures : [];
+        if (rows.length > 0) {
+          setSlateFixtures(rows);
+          setSlateStatus(data.status || 'OK');
+          saveUpcomingSlateCache(rows);
           return;
         }
+        setSlateFixtures([]);
+        setSlateStatus(data.status || 'NO_DATA');
+        return;
       }
-      setSlateFixtures((prev) => (prev.length > 0 ? prev : FALLBACK_UPCOMING));
+      setSlateFixtures((prev) => prev);
+      setSlateStatus((prev) => (prev === 'OK' ? 'UNVERIFIED' : 'NO_DATA'));
     } catch {
-      setSlateFixtures((prev) => (prev.length > 0 ? prev : FALLBACK_UPCOMING));
+      setSlateFixtures((prev) => prev);
+      setSlateStatus((prev) => (prev === 'OK' ? 'UNVERIFIED' : 'NO_DATA'));
     } finally {
       setSlateLoading(false);
     }
@@ -1801,7 +1859,7 @@ export default function App() {
     }
   }
 
-  const baseUpcoming = slateFixtures.length > 0 ? slateFixtures : FALLBACK_UPCOMING;
+  const baseUpcoming = slateFixtures;
   const mergedUpcoming = (() => {
     if (liveFixtures.length === 0) return baseUpcoming;
     const seenKeys = new Set(
@@ -1890,7 +1948,7 @@ export default function App() {
 
       {/* Clean Minimal Top Bar */}
       <header className="apex-glass-bar sticky top-0 z-20 pt-safe px-safe border-b border-slate-200 dark:border-slate-800/80">
-        <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6 sm:py-3">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 sm:gap-8 px-4 py-2.5 sm:px-6 sm:py-3">
           <div className="flex items-center gap-3 min-w-0">
             <a
               href="/"
@@ -1919,16 +1977,16 @@ export default function App() {
             )}
           </div>
 
-          <nav aria-label="Primary workspace navigation" className="hidden sm:flex items-center gap-1">
+          <nav aria-label="Primary workspace navigation" className="hidden sm:flex items-center gap-5">
             {PRIMARY_NAV_TABS.map((nav) => (
               <button
                 key={nav.id}
                 type="button"
                 onClick={() => setActiveTab(nav.id)}
-                className={`min-h-[36px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                className={`relative min-h-[36px] px-1 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 border-b-2 ${
                   activeTab === nav.id
-                    ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                    : 'text-slate-600 hover:text-slate-950 hover:bg-slate-100/70 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-800/70'
+                    ? 'border-emerald-600 text-emerald-800 dark:border-emerald-400 dark:text-emerald-300'
+                    : 'border-transparent text-slate-600 hover:text-slate-950 hover:border-slate-300 dark:text-slate-300 dark:hover:text-white dark:hover:border-slate-600'
                 }`}
               >
                 <span>{nav.label}</span>
@@ -1993,6 +2051,7 @@ export default function App() {
             stagedZmwLegs={stagedZmwLegs}
             onUpdateStagedZmwLegs={setStagedZmwLegs}
             onClearStagedZmwLegs={() => setStagedZmwLegs([])}
+            onSwapPoolChange={setSlipSwapPool}
           />
         )}
 
@@ -2001,6 +2060,10 @@ export default function App() {
             onOpenPredict={() => setActiveTab('chat')}
             onOpenSlips={() => setActiveTab('slips')}
           />
+        )}
+
+        {activeTab === 'workspace' && (
+          <WorkspaceHubView savedPredictions={savedPredictions} />
         )}
 
         {activeTab === 'markets' && (
@@ -2036,6 +2099,8 @@ export default function App() {
         )}
 
         {activeTab === 'live' && <LiveTrackerView onInspectMatch={handlePredictMatch} />}
+
+        {activeTab === 'terminal' && <SplitTerminalDashboard />}
 
         {activeTab === 'smart-match' && <SmartMatchView onInspectMatch={handlePredictMatch} />}
 
@@ -2737,12 +2802,25 @@ export default function App() {
                                 }
                                 className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-left transition-colors hover:border-emerald-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:hover:border-emerald-500"
                               >
-                                <div className="min-w-0">
-                                  <div className="truncate text-xs font-semibold text-slate-900 dark:text-white">
-                                    {fix.homeTeam} vs {fix.awayTeam}
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <TeamCrest
+                                      src={fix.homeCrestUrl}
+                                      teamName={fix.homeTeam}
+                                      size="xs"
+                                    />
+                                    <span className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                                      {fix.homeTeam} vs {fix.awayTeam}
+                                    </span>
+                                    <TeamCrest
+                                      src={fix.awayCrestUrl}
+                                      teamName={fix.awayTeam}
+                                      size="xs"
+                                    />
                                   </div>
                                   <div className="truncate text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
                                     {fix.competition} · {formatFixtureKickoff(fix.utcDate, fix.status, fix.score)}
+                                    {fix.data_source ? ` · ${fix.data_source}` : ''}
                                   </div>
                                 </div>
                                 <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
@@ -2752,8 +2830,10 @@ export default function App() {
                             ))}
                           </div>
                         ) : (
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
-                            No fixtures match the active filter.
+                          <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-3 py-2.5 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-400">
+                            {mergedUpcoming.length === 0
+                              ? `No verified fixtures available (${slateStatus || 'NO_DATA'}). Refresh to query live providers or check SQLite history.`
+                              : 'No fixtures match the active filter.'}
                           </div>
                         )}
                       </div>
@@ -3857,13 +3937,13 @@ export default function App() {
         </div>
       )}
 
-      {/* Mobile Bottom 4-Tab Bar (Hidden when bottom chat composer is active to keep sticky height <= 15%) */}
+      {/* Mobile Bottom 5-Tab Bar (Hidden when bottom chat composer is active to keep sticky height <= 15%) */}
       {(activeTab !== 'chat' || messages.length === 0) && (
         <nav
           aria-label="Mobile workspace navigation"
           className="sm:hidden fixed bottom-0 left-0 right-0 z-30 pb-safe apex-glass-bar border-t border-slate-200 dark:border-slate-800/80"
         >
-          <div className="grid grid-cols-4 h-12">
+          <div className="grid grid-cols-5 h-12">
             {PRIMARY_NAV_TABS.map((nav) => {
               const Icon = nav.icon;
               const isActive = activeTab === nav.id;
@@ -3894,6 +3974,13 @@ export default function App() {
         </nav>
       )}
 
+      <UniversalSlipDrawer
+        stagedLegs={stagedZmwLegs}
+        onUpdateStagedLegs={setStagedZmwLegs}
+        onClearStagedLegs={() => setStagedZmwLegs([])}
+        swapPool={slipSwapPool}
+        mobileNavVisible={activeTab !== 'chat' || messages.length === 0}
+      />
       <SettlementAlertToast
         onOpenArchive={() => setActiveTab('archive')}
         onOpenSlips={() => setActiveTab('slips')}

@@ -35,6 +35,7 @@ import {
   runCortexisTask,
   storeCortexisMemory,
 } from './services/cortexisBridge.ts';
+import { ensureRulesetPersistedInMemory } from './services/apex90Ruleset.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   deleteSavedPredictionForUid,
@@ -63,11 +64,18 @@ import { matches } from './src/db/schema.ts';
 import {
   closeMemoryDb,
   ensureMemoryReady,
+  getFixturesFromSqlite,
   getLatestSlipsStatus,
+  getMarketOddsSnapshots,
+  getMatchGoalsAndCornersBaselines,
+  getMatchRecordById,
   getMemoryStats,
   getResultsSummaryByDate,
+  getTeamCrest,
+  getTeamPropHistoricalBaselines,
   ingestHistoricalMatches,
 } from './services/memoryService.js';
+import { evaluateDataStatus } from './services/crestResolver.js';
 import {
   buildPredictionPayloadFromTwoStage,
   getBrainDiagnostics,
@@ -97,6 +105,21 @@ import memoryAgentRouter from './routes/memory.js';
 import memoryImportRouter from './routes/memoryImportRoute.js';
 import { createChatRouter } from './routes/chat.js';
 import archiveRouter from './routes/archive.js';
+import globalArchiveRouter from './routes/globalArchive.ts';
+import bookingCodesRouter from './routes/bookingCodes.ts';
+import { createUniversalSlipsV1Router } from './routes/universalSlipsV1.ts';
+import {
+  createApex90LiveFixtureProvider,
+  createSlipGenerateRouter,
+} from './routes/slipGenerateV1.ts';
+import conversationsMemoryRouter from './routes/conversationsMemory.ts';
+import { pool as pgPool } from './src/db/index.ts';
+import {
+  createRateLimiter,
+  globalApiErrorHandler,
+  jsonApiNotFoundHandler,
+  securityHeadersMiddleware,
+} from './services/resilienceMiddleware.ts';
 import {
   buildVerifiedExportReports,
   saveScreenshotRunAndVerifiedPicks,
@@ -109,8 +132,22 @@ import { APEX90_BRAND, logger } from './services/logger.js';
 import { buildAccumulatorSlip } from './services/accumulatorService.js';
 import { getCalibrationReport } from './services/calibrationService.js';
 import { generateFastPredictionAsync } from './services/fastPredictionEngine.js';
-import { getMarketCatalog, normalizeTargetMarketInput } from './services/marketCatalog.js';
-import { generateHighConfidenceSlip } from './services/slipBuilderService.js';
+import {
+  TEAMS_PROPS_MARKET_GROUP,
+  getMarketCatalog,
+  isTeamPropMarketKey,
+  normalizeTargetMarketInput,
+} from './services/marketCatalog.js';
+import { buildFixtureTeamsPropsMarkets } from './services/teamPropOddsNormalizer.js';
+import { buildCanonicalMatchContext } from './services/matchContext.js';
+import { resolveStageConflicts } from './services/resolveStageConflicts.js';
+import {
+  DEFAULT_EDGE_THRESHOLD,
+  buildProductionStreamEvents,
+  evaluateFixtureDynamicEdge,
+  runProductionEngine,
+} from './services/dynamicEdgeEngine.js';
+import { formatSlipAsWhatsApp, generateHighConfidenceSlip } from './services/slipBuilderService.js';
 import {
   getWorldwideBackfillStatus,
   runWorldwideBackfill,
@@ -276,7 +313,8 @@ async function seedMemoryFromPostgres() {
     logger.warn('Non-fatal PostgreSQL historical seed skipped', extractPgErrorMessage(err));
   } finally {
     const afterStats = getMemoryStats();
-    if (Number(afterStats.totalStoredMatches) < 450000) {
+    const autoBackfillEnabled = process.env.ENABLE_AUTO_BACKFILL === 'true';
+    if (autoBackfillEnabled && Number(afterStats.totalStoredMatches) < 450000) {
       logger.memory(
         'BACKFILL_AUTO',
         afterStats.totalStoredMatches,
@@ -291,6 +329,7 @@ async function startServer() {
   const app = express();
   const bootedAt = Date.now();
   app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware);
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Powered-By', APEX90_BRAND.name);
     res.setHeader('X-Apex90-Engine', APEX90_BRAND.slug);
@@ -298,8 +337,80 @@ async function startServer() {
     next();
   });
 
+  // Bounded rate limiters protecting CPU/RAM from runaway retries without throttling health probes
+  app.use(
+    '/api',
+    createRateLimiter({
+      windowMs: 60_000,
+      max: 240,
+      label: 'API',
+      skipPaths: ['/health', '/health/readiness', '/status', '/live/stream', '/global-archive/live/stream'],
+    }),
+  );
+  const heavyRouteLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    label: 'Heavy operation',
+  });
+  app.use('/api/global-archive/import', heavyRouteLimiter);
+  app.use('/api/global-archive/backfill/step', heavyRouteLimiter);
+  app.use('/api/memory/import', heavyRouteLimiter);
+  app.use('/api/predict-screenshot', heavyRouteLimiter);
+
   const memoryState = ensureMemoryReady();
   logger.memory('READY', memoryState.mode.toUpperCase(), memoryState.dbPath);
+
+  /**
+   * GET /api/health
+   * Instant zero-external-call JSON liveness probe for uptime monitors and load balancers.
+   */
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const mem = process.memoryUsage();
+    let totalMatches = 0;
+    let sqliteReady = false;
+    try {
+      const stats = getMemoryStats();
+      sqliteReady = true;
+      totalMatches = Number(stats?.totalStoredMatches || 0);
+    } catch {
+      sqliteReady = false;
+    }
+    return res.status(sqliteReady ? 200 : 503).json({
+      ok: sqliteReady,
+      status: sqliteReady ? 'live' : 'degraded',
+      service: APEX90_BRAND.name,
+      uptimeSec: Math.round((Date.now() - bootedAt) / 1000),
+      memoryMb: {
+        rss: Math.round(mem.rss / (1024 * 1024)),
+        heapUsed: Math.round(mem.heapUsed / (1024 * 1024)),
+      },
+      sqliteReady,
+      totalMatches,
+      liveTracker: getLiveTrackerStatus(),
+    });
+  });
+
+  /**
+   * GET /api/health/readiness
+   * Fast readiness probe verifying local storage & search provider registry without hitting paid APIs.
+   */
+  app.get('/api/health/readiness', (_req: Request, res: Response) => {
+    try {
+      const stats = getMemoryStats();
+      const searchStatus = getSearchServiceStatus();
+      const healthySearchCount = (searchStatus.providers || []).filter((p: { healthy?: boolean }) => p.healthy).length;
+      return res.json({
+        ok: true,
+        ready: true,
+        sqliteMatches: Number(stats?.totalStoredMatches || 0),
+        healthySearchProviders: healthySearchCount,
+        uptimeSec: Math.round((Date.now() - bootedAt) / 1000),
+      });
+    } catch (err: unknown) {
+      logger.warn('Readiness probe degraded', err instanceof Error ? err.message : String(err));
+      return res.status(503).json({ ok: false, ready: false, error: 'Storage layer not ready.' });
+    }
+  });
 
   // Generous payload parsers for imports, smart match, and general requests
   app.use(
@@ -327,6 +438,26 @@ async function startServer() {
 
   app.use('/api/archive', archiveRouter);
   logger.info('Registered verified archive & settlement routes: /api/archive/*');
+
+  app.use('/api/global-archive', globalArchiveRouter);
+  logger.info('Registered canonical PostgreSQL global football archive routes: /api/global-archive/*');
+
+  app.use('/api/booking-codes', bookingCodesRouter);
+  logger.info('Registered shareable booking code routes: /api/booking-codes/*');
+
+  app.use('/api/v1/slips', createSlipGenerateRouter(pgPool, createApex90LiveFixtureProvider()));
+  app.use('/api/v1/slips', createUniversalSlipsV1Router(pgPool));
+  logger.info('Registered universal bet slip v1 routes (generate + REST + SSE): /api/v1/slips/*');
+
+  app.use('/api/conversations', conversationsMemoryRouter);
+  logger.info('Registered PostgreSQL conversation & pgvector memory routes: /api/conversations/*');
+  void ensureRulesetPersistedInMemory(pgPool)
+    .then((res) => {
+      logger.info(`APEX 90 Ruleset v1 ready in agent_memories (id=${res.id}, inserted=${res.inserted})`);
+    })
+    .catch((err) => {
+      logger.warn('APEX 90 Ruleset v1 persistence skipped on boot', extractPgErrorMessage(err));
+    });
 
   /**
    * POST /api/export-verified
@@ -1097,6 +1228,8 @@ async function startServer() {
           brand: APEX90_BRAND.name,
           tagline: APEX90_BRAND.tagline,
           isCompleteCheck: false,
+          dataStatus: twoStage.dataStatus || 'UNVERIFIED',
+          verdictAction: 'PASS',
           completenessPct: twoStage.completenessPct ?? 0,
           checkStatus: twoStage.checkStatus,
           diagnosticReport: twoStage.diagnosticReport,
@@ -1125,6 +1258,8 @@ async function startServer() {
           brand: APEX90_BRAND.name,
           tagline: APEX90_BRAND.tagline,
           isCompleteCheck: true,
+          dataStatus: twoStage.dataStatus || 'OK',
+          verdictAction: 'PASS',
           completenessPct: twoStage.completenessPct ?? 100,
           checkStatus: twoStage.checkStatus,
           diagnosticReport: twoStage.diagnosticReport,
@@ -1192,6 +1327,8 @@ async function startServer() {
         brand: APEX90_BRAND.name,
         tagline: APEX90_BRAND.tagline,
         isCompleteCheck: true,
+        dataStatus: twoStage.dataStatus || 'OK',
+        verdictAction: 'PICK',
         completenessPct: 100,
         checkStatus: twoStage.checkStatus,
         diagnosticReport: twoStage.diagnosticReport,
@@ -1257,9 +1394,10 @@ async function startServer() {
   app.get('/api/markets', (req: Request, res: Response) => {
     try {
       const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+      const group = typeof req.query.group === 'string' ? req.query.group.trim() : '';
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
       const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
-      return res.json(getMarketCatalog({ category, q, search }));
+      return res.json(getMarketCatalog({ category, group, q, search }));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       logger.error('GET /api/markets failed', msg);
@@ -1273,7 +1411,22 @@ async function startServer() {
    */
   app.post('/api/slips/generate', async (req: Request, res: Response) => {
     try {
-      const { size, date, leagues, marketMode, targetMarket, marketId, marketName, minHitRate, bypassCache } = req.body ?? {};
+      const {
+        size,
+        date,
+        leagues,
+        marketMode,
+        targetMarket,
+        marketId,
+        marketName,
+        minHitRate,
+        bypassCache,
+        gateMode,
+        allowRelaxedFallback,
+        windowHours,
+        autoWidenWindow,
+        includeAllTrackedLeagues,
+      } = req.body ?? {};
       const parsedSize = Math.round(Number(size));
       const slipSize = Number.isFinite(parsedSize) && parsedSize >= 1 ? parsedSize : 5;
       const normalizedLeagues: string[] = Array.isArray(leagues)
@@ -1290,6 +1443,19 @@ async function startServer() {
               ? marketName.trim()
               : '';
       const resolvedTargetMarket = normalizeTargetMarketInput(rawTargetMarket) || '';
+      const resolvedGateMode =
+        typeof gateMode === 'string' && gateMode.trim().toUpperCase() === 'RELAXED'
+          ? 'RELAXED'
+          : 'STRICT';
+      const resolvedAllowRelaxed =
+        typeof allowRelaxedFallback === 'boolean' ? allowRelaxedFallback : true;
+      const parsedWindowHours = Number(windowHours);
+      const resolvedWindowHours = Number.isFinite(parsedWindowHours) ? parsedWindowHours : 24;
+      const resolvedAutoWiden =
+        typeof autoWidenWindow === 'boolean' ? autoWidenWindow : true;
+      const resolvedIncludeAll =
+        typeof includeAllTrackedLeagues === 'boolean' ? includeAllTrackedLeagues : undefined;
+
       const slip = await generateHighConfidenceSlip({
         size: slipSize,
         date: typeof date === 'string' ? date.trim() : '',
@@ -1298,8 +1464,16 @@ async function startServer() {
         targetMarket: resolvedTargetMarket,
         minHitRate: Number.isFinite(Number(minHitRate)) ? Number(minHitRate) : 0,
         bypassCache: Boolean(bypassCache),
+        gateMode: resolvedGateMode,
+        allowRelaxedFallback: resolvedAllowRelaxed,
+        windowHours: resolvedWindowHours,
+        autoWidenWindow: resolvedAutoWiden,
+        includeAllTrackedLeagues: resolvedIncludeAll,
       });
-      return res.json(slip);
+      return res.json({
+        ...slip,
+        whatsappText: formatSlipAsWhatsApp(slip),
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       logger.error('POST /api/slips/generate failed', msg);
@@ -1309,14 +1483,13 @@ async function startServer() {
 
   /**
    * GET /api/slips/daily
-   * Convenience cached daily slip endpoint (supports arbitrary ?size=&date=YYYY-MM-DD&marketMode=...&targetMarket=...&minHitRate=).
+   * Convenience cached daily slip endpoint (supports ?size=&date=YYYY-MM-DD&marketMode=&targetMarket=&minHitRate=&gateMode=&allowRelaxedFallback=&windowHours=&autoWidenWindow=&includeAllTrackedLeagues=).
    */
   app.get('/api/slips/daily', async (req: Request, res: Response) => {
     try {
       const sizeParam = Math.round(Number(req.query.size));
       const slipSize = Number.isFinite(sizeParam) && sizeParam >= 1 ? sizeParam : 5;
       const rawDateParam = typeof req.query.date === 'string' ? req.query.date.trim() : '';
-      const dateParam = rawDateParam || formatZambiaDate();
       const leaguesParam = typeof req.query.leagues === 'string' ? req.query.leagues.trim() : '';
       const normalizedLeagues: string[] = leaguesParam
         ? leaguesParam.split(',').map((l) => l.trim()).filter(Boolean)
@@ -1331,17 +1504,43 @@ async function startServer() {
             : '';
       const minHitRateParam = Number(req.query.minHitRate);
       const bypassCache = req.query.refresh === 'true' || req.query.bypassCache === 'true';
+      const rawGateModeParam =
+        typeof req.query.gateMode === 'string' ? req.query.gateMode.trim().toUpperCase() : 'STRICT';
+      const gateModeParam = rawGateModeParam === 'RELAXED' ? 'RELAXED' : 'STRICT';
+      const allowRelaxedParam =
+        req.query.allowRelaxedFallback === 'false'
+          ? false
+          : req.query.allowRelaxedFallback === 'true'
+            ? true
+            : true;
+      const windowHoursParam = Number(req.query.windowHours);
+      const resolvedWindowHours = Number.isFinite(windowHoursParam) ? windowHoursParam : 24;
+      const autoWidenParam = req.query.autoWidenWindow === 'false' ? false : true;
+      const includeAllParam =
+        req.query.includeAllTrackedLeagues === 'true'
+          ? true
+          : req.query.includeAllTrackedLeagues === 'false'
+            ? false
+            : undefined;
 
       const slip = await generateHighConfidenceSlip({
         size: slipSize,
-        date: dateParam,
+        date: rawDateParam,
         leagues: normalizedLeagues,
         marketMode: marketModeParam,
         targetMarket: targetMarketParam,
         minHitRate: Number.isFinite(minHitRateParam) ? minHitRateParam : 0,
         bypassCache,
+        gateMode: gateModeParam,
+        allowRelaxedFallback: allowRelaxedParam,
+        windowHours: resolvedWindowHours,
+        autoWidenWindow: autoWidenParam,
+        includeAllTrackedLeagues: includeAllParam,
       });
-      return res.json(slip);
+      return res.json({
+        ...slip,
+        whatsappText: formatSlipAsWhatsApp(slip),
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
       logger.error('GET /api/slips/daily failed', msg);
@@ -1441,14 +1640,22 @@ async function startServer() {
                 expectedGoalsAway: twoStage.stage1?.quantitative?.lambdaAway ?? 1.15,
                 statsCompleteness: completeness,
               },
+              dataSource: twoStage.data_source || 'none',
+              fetchedAt: twoStage.fetched_at || null,
+              dataStatus: twoStage.dataStatus || 'UNVERIFIED',
+              verdictAction: 'PASS',
               homeTeam: {
                 name: hName,
                 short: hName.slice(0, 3).toUpperCase(),
+                teamId: twoStage.homeTeamId ?? null,
+                crestUrl: twoStage.homeCrestUrl ?? null,
                 form: [],
               },
               awayTeam: {
                 name: aName,
                 short: aName.slice(0, 3).toUpperCase(),
+                teamId: twoStage.awayTeamId ?? null,
+                crestUrl: twoStage.awayCrestUrl ?? null,
                 form: [],
               },
               probabilities: {
@@ -1599,18 +1806,868 @@ async function startServer() {
 
   /**
    * GET /api/football/upcoming
-   * Returns upcoming & live scheduled matches from PostgreSQL + public ESPN scoreboards.
+   * Returns upcoming & live scheduled matches from PostgreSQL + public ESPN scoreboards
+   * enriched with real club crests, data_source, fetched_at, and explicit NO_DATA/UNVERIFIED status.
    */
   app.get('/api/football/upcoming', async (req: Request, res: Response) => {
     try {
       const refresh = req.query.refresh === 'true';
       const limitRaw = Number(req.query.limit);
       const limit = Number.isFinite(limitRaw) ? limitRaw : 12;
-      const fixtures = await listUpcomingMatches({ limit, refresh });
-      return res.json({ ok: true, fixtures });
+      const rawFixtures = await listUpcomingMatches({ limit, refresh });
+      const fetchedAt = new Date().toISOString();
+      const fixtures = rawFixtures.map((f) => {
+        const provider = String(f.provider || '');
+        const homeCrest = getTeamCrest({ teamName: f.homeTeam, provider });
+        const awayCrest = getTeamCrest({ teamName: f.awayTeam, provider });
+        return {
+          ...f,
+          homeTeamId: homeCrest.team_id || null,
+          awayTeamId: awayCrest.team_id || null,
+          homeCrestUrl: homeCrest.crest_url || null,
+          awayCrestUrl: awayCrest.crest_url || null,
+          crest_url: {
+            home: homeCrest.crest_url || null,
+            away: awayCrest.crest_url || null,
+          },
+          data_source: provider || 'unverified',
+          fetched_at: fetchedAt,
+          dataStatus: evaluateDataStatus({
+            hasData: true,
+            dataSource: provider,
+            fetchedAt,
+          }),
+        };
+      });
+      const status =
+        fixtures.length === 0
+          ? 'NO_DATA'
+          : fixtures.every((f) => f.dataStatus === 'OK')
+            ? 'OK'
+            : 'UNVERIFIED';
+      return res.json({
+        ok: true,
+        status,
+        data_source: fixtures[0]?.data_source || 'none',
+        fetched_at: fetchedAt,
+        fixtures,
+      });
     } catch (err: unknown) {
       logger.error('GET /api/football/upcoming failed', extractPgErrorMessage(err));
-      return res.status(500).json({ error: 'Failed to retrieve upcoming matches.' });
+      return res.status(500).json({ ok: false, status: 'NO_DATA', fixtures: [], error: 'Failed to retrieve upcoming matches.' });
+    }
+  });
+
+  /**
+   * GET /api/fixtures
+   * Returns real fixtures stored in SQLite (with optional live refresh) including
+   * canonical crest_url, data_source, fetched_at, and explicit NO_DATA / UNVERIFIED status.
+   */
+  app.get('/api/fixtures', async (req: Request, res: Response) => {
+    try {
+      const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : undefined;
+      const league = typeof req.query.league === 'string' ? req.query.league.trim().slice(0, 80) : '';
+      const team = typeof req.query.team === 'string' ? req.query.team.trim().slice(0, 80) : '';
+      const limitRaw = Number(req.query.limit);
+      const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, limitRaw)) : 40;
+      const shouldRefresh = req.query.refresh === 'true';
+
+      let fixtures = getFixturesFromSqlite({
+        date: date || '',
+        league,
+        team,
+        limit,
+      });
+
+      let sourceLabel = fixtures[0]?.data_source || 'sqlite';
+      let fetchedAt = fixtures[0]?.fetched_at || null;
+
+      if (shouldRefresh || fixtures.length === 0) {
+        const liveRes = await getFixturesAndLiveScores({
+          date: date || undefined,
+          league: league || undefined,
+          team: team || undefined,
+          bypassCache: shouldRefresh,
+        });
+        const liveList = Array.isArray(liveRes?.fixtures) ? liveRes.fixtures : [];
+        if (liveList.length > 0) {
+          const nowIso = new Date().toISOString();
+          fixtures = liveList.slice(0, limit).map((f: Record<string, unknown>) => {
+            const p = String(f.data_source || f.provider || liveRes.source || 'provider_api');
+            const homeName = String(f.homeTeam || '');
+            const awayName = String(f.awayTeam || '');
+            const homeCrest = f.homeCrestUrl
+              ? { url: String(f.homeCrestUrl), source: 'provider_api', verified: true }
+              : getTeamCrest({
+                  teamId: (f.homeTeamId as string | number | null) ?? null,
+                  teamName: homeName,
+                  provider: p,
+                });
+            const awayCrest = f.awayCrestUrl
+              ? { url: String(f.awayCrestUrl), source: 'provider_api', verified: true }
+              : getTeamCrest({
+                  teamId: (f.awayTeamId as string | number | null) ?? null,
+                  teamName: awayName,
+                  provider: p,
+                });
+            const homeUrl = ('url' in homeCrest ? homeCrest.url : homeCrest.crest_url) || null;
+            const awayUrl = ('url' in awayCrest ? awayCrest.url : awayCrest.crest_url) || null;
+            const fAt = String(f.fetched_at || nowIso);
+            return {
+              ...f,
+              homeCrestUrl: homeUrl,
+              awayCrestUrl: awayUrl,
+              crest_url: { home: homeUrl, away: awayUrl },
+              data_source: p,
+              fetched_at: fAt,
+              dataStatus: evaluateDataStatus({ hasData: true, dataSource: p, fetchedAt: fAt }),
+            };
+          });
+          sourceLabel = String(liveRes.source || fixtures[0]?.data_source || 'provider_api');
+          fetchedAt = nowIso;
+        }
+      }
+
+      if (fixtures.length === 0) {
+        return res.json({
+          ok: true,
+          status: 'NO_DATA',
+          data_source: 'none',
+          fetched_at: new Date().toISOString(),
+          count: 0,
+          fixtures: [],
+          message: 'No verified fixture data available from database or live providers.',
+        });
+      }
+
+      const overallStatus = fixtures.every((f: Record<string, unknown>) => f.dataStatus === 'OK')
+        ? 'OK'
+        : 'UNVERIFIED';
+
+      return res.json({
+        ok: true,
+        status: overallStatus,
+        data_source: sourceLabel,
+        fetched_at: fetchedAt || new Date().toISOString(),
+        count: fixtures.length,
+        fixtures,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('GET /api/fixtures failed', msg);
+      return res.status(500).json({
+        ok: false,
+        status: 'NO_DATA',
+        fixtures: [],
+        error: 'Failed to retrieve fixtures.',
+      });
+    }
+  });
+
+  /**
+   * GET /api/match/:id
+   * Returns a single real match record from SQLite with canonical crest URLs,
+   * data_source, fetched_at, and explicit OK / UNVERIFIED / NO_DATA status.
+   */
+  app.get('/api/match/:id', (req: Request, res: Response) => {
+    try {
+      const matchId = String(req.params.id || '').trim();
+      if (!matchId || matchId.length > 180 || !/^[a-zA-Z0-9_.:-]+$/.test(matchId)) {
+        return res.status(400).json({
+          ok: false,
+          status: 'NO_DATA',
+          error: 'Invalid match id.',
+        });
+      }
+      const match = getMatchRecordById(matchId);
+      if (!match) {
+        return res.status(404).json({
+          ok: false,
+          status: 'NO_DATA',
+          data_source: 'none',
+          fetched_at: new Date().toISOString(),
+          error: 'Match not found in verified store.',
+        });
+      }
+      return res.json({
+        ok: true,
+        status: match.dataStatus || 'UNVERIFIED',
+        data_source: match.data_source || 'sqlite',
+        fetched_at: match.fetched_at || null,
+        crest_url: match.crest_url || {
+          home: match.homeCrestUrl || null,
+          away: match.awayCrestUrl || null,
+        },
+        match,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('GET /api/match/:id failed', msg);
+      return res.status(500).json({
+        ok: false,
+        status: 'NO_DATA',
+        error: 'Failed to retrieve match record.',
+      });
+    }
+  });
+
+  /**
+   * GET /api/fixtures/:id/markets?group=TEAMS_PROPS&market_key=...
+   * Returns all 27 canonical TEAMS_PROPS markets (or filtered by market_key)
+   * merged with SQLite `market_odds_snapshots`, real per-90 historical baselines,
+   * stage conflict PASS/LOCKED flags, and verified team crest URLs.
+   */
+  app.get('/api/fixtures/:id/markets', (req: Request, res: Response) => {
+    try {
+      const fixtureId = String(req.params.id || '').trim();
+      if (!fixtureId || fixtureId.length > 180 || !/^[a-zA-Z0-9_.:-]+$/.test(fixtureId)) {
+        return res.status(400).json({
+          ok: false,
+          status: 'NO_DATA',
+          error: 'Invalid fixture id.',
+        });
+      }
+
+      const group = String(req.query.group || TEAMS_PROPS_MARKET_GROUP).trim().toUpperCase();
+      if (group !== TEAMS_PROPS_MARKET_GROUP && group !== 'ALL') {
+        return res.status(400).json({
+          ok: false,
+          error: `Unsupported market group "${group}". Use TEAMS_PROPS.`,
+        });
+      }
+
+      const marketKey = typeof req.query.market_key === 'string'
+        ? req.query.market_key.trim().toLowerCase()
+        : '';
+      if (marketKey && !isTeamPropMarketKey(marketKey)) {
+        return res.status(400).json({
+          ok: false,
+          error: `Unknown TEAMS_PROPS market_key "${marketKey}".`,
+        });
+      }
+
+      const match = getMatchRecordById(fixtureId);
+      const qHome = typeof req.query.homeTeam === 'string' ? req.query.homeTeam.trim().slice(0, 80) : '';
+      const qAway = typeof req.query.awayTeam === 'string' ? req.query.awayTeam.trim().slice(0, 80) : '';
+      const homeTeam = match?.homeTeam || qHome || '';
+      const awayTeam = match?.awayTeam || qAway || '';
+      const dataSource = match?.data_source || (homeTeam && awayTeam ? 'sqlite_history' : 'unavailable');
+      const fetchedAt = match?.fetched_at || null;
+      const fetchedAtCat = formatZambiaDateTimeCAT(fetchedAt || new Date());
+
+      const homeCrestObj = homeTeam
+        ? {
+            url:
+              match?.homeCrestUrl ||
+              getTeamCrest({ teamId: match?.homeTeamId ?? null, teamName: homeTeam, provider: dataSource }).crest_url ||
+              null,
+          }
+        : { url: null };
+      const awayCrestObj = awayTeam
+        ? {
+            url:
+              match?.awayCrestUrl ||
+              getTeamCrest({ teamId: match?.awayTeamId ?? null, teamName: awayTeam, provider: dataSource }).crest_url ||
+              null,
+          }
+        : { url: null };
+
+      const baselines = getTeamPropHistoricalBaselines({ homeTeam, awayTeam, limit: 25 });
+      const snapshots = getMarketOddsSnapshots({
+        fixtureId,
+        group: TEAMS_PROPS_MARKET_GROUP,
+        marketKey,
+      });
+
+      const canonicalCtx = buildCanonicalMatchContext({
+        fixtureId,
+        baseContext: {
+          matchId: fixtureId,
+          homeTeam,
+          awayTeam,
+          data_source: dataSource,
+          fetched_at: fetchedAt,
+        },
+        historicalBaselines: baselines,
+        oddsSnapshots: snapshots,
+        fetchedAtCat,
+      });
+
+      const filteredMarkets = marketKey
+        ? buildFixtureTeamsPropsMarkets({
+            fixtureId,
+            snapshots,
+            historicalBaselines: canonicalCtx.stage1_historical.team_prop_baselines,
+            marketKeyFilter: marketKey,
+            fetchedAtCat,
+          })
+        : canonicalCtx.stage2_api.team_prop_markets;
+
+      const dataStatus = evaluateDataStatus({
+        hasData: Boolean(match || snapshots.length > 0 || (homeTeam && awayTeam)),
+        dataSource,
+        fetchedAt,
+      });
+
+      const stageConflicts = resolveStageConflicts({
+        matchContext: canonicalCtx,
+        dataStatus,
+        isCompleteCheck: Boolean(match || snapshots.length > 0),
+        requestedMarketKey: marketKey || null,
+      });
+
+      const openCount = filteredMarkets.filter((m: { is_locked?: boolean }) => !m.is_locked).length;
+      return res.json({
+        ok: true,
+        fixture_id: fixtureId,
+        market_group: TEAMS_PROPS_MARKET_GROUP,
+        market_key_filter: marketKey || null,
+        homeTeam: homeTeam || null,
+        awayTeam: awayTeam || null,
+        crest_url: {
+          home: homeCrestObj.url,
+          away: awayCrestObj.url,
+        },
+        data_source: dataSource,
+        fetched_at: fetchedAt,
+        fetched_at_cat: fetchedAtCat,
+        dataStatus,
+        summary: {
+          totalMarkets: filteredMarkets.length,
+          openMarkets: openCount,
+          lockedMarkets: filteredMarkets.length - openCount,
+        },
+        stage1_historical: {
+          team_prop_baselines: canonicalCtx.stage1_historical.team_prop_baselines,
+        },
+        stage2_api: {
+          team_prop_markets: filteredMarkets,
+        },
+        stageConflicts,
+        markets: filteredMarkets,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('GET /api/fixtures/:id/markets failed', msg);
+      return res.status(500).json({
+        ok: false,
+        status: 'NO_DATA',
+        error: 'Failed to load TEAMS_PROPS markets for fixture.',
+      });
+    }
+  });
+
+  /**
+   * GET /api/fixtures/:id/edge-evaluation
+   * Dynamic Edge-Weighting Engine: calculates independent baselines across
+   * goals, shots, shots on target, corners, offsides, fouls, and tackles BEFORE
+   * comparing against persisted bookmaker implied odds, enforces the edge gate
+   * (default 4.0%), and returns ONLY the single highest-edge market key or PASS.
+   */
+  app.get('/api/fixtures/:id/edge-evaluation', (req: Request, res: Response) => {
+    try {
+      const fixtureId = String(req.params.id || '').trim();
+      if (!fixtureId || fixtureId.length > 180 || !/^[a-zA-Z0-9_.:-]+$/.test(fixtureId)) {
+        return res.status(400).json({
+          ok: false,
+          decision: 'PASS',
+          verdict: 'DECISION: PASS | REASON: Unpredictable / Variance below edge threshold.',
+          error: 'Invalid fixture id.',
+        });
+      }
+
+      const rawThreshold = typeof req.query.threshold === 'string' ? Number(req.query.threshold) : NaN;
+      const edgeThreshold = Number.isFinite(rawThreshold)
+        ? Math.max(0.01, Math.min(0.25, rawThreshold))
+        : DEFAULT_EDGE_THRESHOLD;
+
+      const match = getMatchRecordById(fixtureId) as {
+        homeTeam?: string;
+        awayTeam?: string;
+        homeTeamId?: string | number | null;
+        awayTeamId?: string | number | null;
+        homeCrestUrl?: string | null;
+        awayCrestUrl?: string | null;
+        data_source?: string | null;
+        fetched_at?: string | null;
+        isLive?: boolean;
+        elapsedMinute?: number | null;
+        score?: { home?: number | null; away?: number | null };
+        stats?: {
+          shots?: { home?: number | null; away?: number | null };
+          shotsOnTarget?: { home?: number | null; away?: number | null };
+          corners?: { home?: number | null; away?: number | null };
+          offsides?: { home?: number | null; away?: number | null };
+          fouls?: { home?: number | null; away?: number | null };
+          tackles?: { home?: number | null; away?: number | null };
+        };
+      } | null;
+
+      const qHome = typeof req.query.homeTeam === 'string' ? req.query.homeTeam.trim().slice(0, 80) : '';
+      const qAway = typeof req.query.awayTeam === 'string' ? req.query.awayTeam.trim().slice(0, 80) : '';
+      const homeTeam = match?.homeTeam || qHome || '';
+      const awayTeam = match?.awayTeam || qAway || '';
+      const dataSource = match?.data_source || (homeTeam && awayTeam ? 'sqlite_history' : 'unavailable');
+      const fetchedAt = match?.fetched_at || null;
+
+      const homeCrestUrl = homeTeam
+        ? match?.homeCrestUrl ||
+          getTeamCrest({ teamId: match?.homeTeamId ?? null, teamName: homeTeam, provider: dataSource }).crest_url ||
+          null
+        : null;
+      const awayCrestUrl = awayTeam
+        ? match?.awayCrestUrl ||
+          getTeamCrest({ teamId: match?.awayTeamId ?? null, teamName: awayTeam, provider: dataSource }).crest_url ||
+          null
+        : null;
+
+      const teamPropBaselines = getTeamPropHistoricalBaselines({ homeTeam, awayTeam, limit: 25 });
+      const matchBaselines = getMatchGoalsAndCornersBaselines({ homeTeam, awayTeam, limit: 25 });
+      const marketOdds = getMarketOddsSnapshots({ fixtureId, group: 'ALL' });
+
+      const liveStats = match?.isLive
+        ? {
+            elapsed: match.elapsedMinute ?? null,
+            goals: match.score ? { home: match.score.home ?? null, away: match.score.away ?? null } : null,
+            shots: match.stats?.shots ?? null,
+            shotsOnTarget: match.stats?.shotsOnTarget ?? null,
+            corners: match.stats?.corners ?? null,
+            offsides: match.stats?.offsides ?? null,
+            fouls: match.stats?.fouls ?? null,
+            tackles: match.stats?.tackles ?? null,
+          }
+        : null;
+
+      const dataStatus = evaluateDataStatus({
+        hasData: Boolean(match || marketOdds.length > 0 || (homeTeam && awayTeam)),
+        dataSource,
+        fetchedAt,
+      });
+
+      const evaluation = evaluateFixtureDynamicEdge({
+        fixtureId,
+        homeTeam,
+        awayTeam,
+        teamPropBaselines,
+        matchBaselines,
+        liveStats,
+        marketOdds,
+        edgeThreshold,
+        dataStatus,
+      });
+
+      return res.json({
+        ...evaluation,
+        stage1_snapshot: {
+          home: {
+            goals: matchBaselines.homeGoalsAvg,
+            goalsSamples: matchBaselines.homeGoalsSamples,
+            shots: teamPropBaselines.home?.per90?.shots ?? null,
+            shotsSamples:
+              (teamPropBaselines.home?.sampleCounts as { shots?: number } | undefined)?.shots ?? 0,
+            shots_on_target: teamPropBaselines.home?.per90?.shots_on_target ?? null,
+            corners: matchBaselines.homeCornersAvg,
+            cornersSamples: matchBaselines.homeCornersSamples,
+            offsides: teamPropBaselines.home?.per90?.offsides ?? null,
+            fouls: teamPropBaselines.home?.per90?.fouls ?? null,
+            tackles: teamPropBaselines.home?.per90?.tackles ?? null,
+          },
+          away: {
+            goals: matchBaselines.awayGoalsAvg,
+            goalsSamples: matchBaselines.awayGoalsSamples,
+            shots: teamPropBaselines.away?.per90?.shots ?? null,
+            shotsSamples:
+              (teamPropBaselines.away?.sampleCounts as { shots?: number } | undefined)?.shots ?? 0,
+            shots_on_target: teamPropBaselines.away?.per90?.shots_on_target ?? null,
+            corners: matchBaselines.awayCornersAvg,
+            cornersSamples: matchBaselines.awayCornersSamples,
+            offsides: teamPropBaselines.away?.per90?.offsides ?? null,
+            fouls: teamPropBaselines.away?.per90?.fouls ?? null,
+            tackles: teamPropBaselines.away?.per90?.tackles ?? null,
+          },
+        },
+        data_source: dataSource,
+        crest_url: {
+          home: homeCrestUrl,
+          away: awayCrestUrl,
+        },
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('GET /api/fixtures/:id/edge-evaluation failed', msg);
+      return res.status(500).json({
+        ok: false,
+        decision: 'PASS',
+        auto_pass: true,
+        calculations_executed: false,
+        verdict: 'DECISION: PASS | REASON: Unpredictable / Variance below edge threshold.',
+        error: 'Failed to evaluate dynamic edge for fixture.',
+      });
+    }
+  });
+
+  /**
+   * POST /api/production-engine/evaluate
+   * Ingests a fixture + odds payload directly, enforces Rule 1 strict validation
+   * (short-circuiting to automatic PASS with zero calculations if fixture metadata,
+   * team names, market lines, odds, or stage-1 baselines are missing/null),
+   * converts odds via `1 / Odds`, computes `Variance = Baseline - Implied`,
+   * and returns ONLY the single highest-edge pick when the threshold is cleared.
+   */
+  app.post('/api/production-engine/evaluate', (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const rawFixtureId = String(body.fixture_id ?? body.fixtureId ?? '').trim();
+      const fixtureId =
+        rawFixtureId && rawFixtureId.length <= 180 && /^[a-zA-Z0-9_.:-]+$/.test(rawFixtureId)
+          ? rawFixtureId
+          : '';
+      const homeTeam = typeof body.homeTeam === 'string' ? body.homeTeam.trim().slice(0, 80) : '';
+      const awayTeam = typeof body.awayTeam === 'string' ? body.awayTeam.trim().slice(0, 80) : '';
+      const rawThreshold = Number(body.edgeThreshold ?? body.threshold);
+      const edgeThreshold = Number.isFinite(rawThreshold)
+        ? Math.max(0.01, Math.min(0.25, rawThreshold))
+        : DEFAULT_EDGE_THRESHOLD;
+
+      const rawOddsInput = Array.isArray(body.marketOdds)
+        ? body.marketOdds
+        : Array.isArray(body.market_odds)
+          ? body.market_odds
+          : Array.isArray(body.odds)
+            ? body.odds
+            : null;
+
+      // Sanitize incoming odds lines (cap at 200 rows; keep only structured fields)
+      const sanitizedOdds = rawOddsInput
+        ? rawOddsInput.slice(0, 200).map((item) => {
+            const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+            return {
+              market_key: typeof row.market_key === 'string'
+                ? row.market_key.trim().toLowerCase().slice(0, 64)
+                : typeof row.marketKey === 'string'
+                  ? row.marketKey.trim().toLowerCase().slice(0, 64)
+                  : '',
+              market_name: typeof row.market_name === 'string' ? row.market_name.trim().slice(0, 80) : undefined,
+              line_value: row.line_value ?? row.lineValue ?? null,
+              over_odds: row.over_odds ?? row.overOdds ?? null,
+              under_odds: row.under_odds ?? row.underOdds ?? null,
+              is_locked: Boolean(row.is_locked ?? row.isLocked),
+              provider_source: typeof row.provider_source === 'string'
+                ? row.provider_source.trim().slice(0, 60)
+                : typeof row.providerSource === 'string'
+                  ? row.providerSource.trim().slice(0, 60)
+                  : 'request_payload',
+              provenance: typeof row.provenance === 'string' ? row.provenance.trim().slice(0, 80) : 'ingested_payload',
+            };
+          })
+        : fixtureId
+          ? getMarketOddsSnapshots({ fixtureId, group: 'ALL' })
+          : [];
+
+      // Look up stage-1 SQLite baselines only when team names are present
+      const teamPropBaselines =
+        body.teamPropBaselines && typeof body.teamPropBaselines === 'object'
+          ? (body.teamPropBaselines as Record<string, unknown>)
+          : homeTeam && awayTeam
+            ? getTeamPropHistoricalBaselines({ homeTeam, awayTeam, limit: 25 })
+            : null;
+
+      const matchBaselines =
+        body.matchBaselines && typeof body.matchBaselines === 'object'
+          ? (body.matchBaselines as Record<string, unknown>)
+          : homeTeam && awayTeam
+            ? getMatchGoalsAndCornersBaselines({ homeTeam, awayTeam, limit: 25 })
+            : null;
+
+      const liveStats =
+        body.liveStats && typeof body.liveStats === 'object'
+          ? (body.liveStats as Record<string, unknown>)
+          : null;
+
+      const requestedDataStatus =
+        typeof body.dataStatus === 'string' && ['OK', 'UNVERIFIED', 'NO_DATA'].includes(body.dataStatus.toUpperCase())
+          ? body.dataStatus.toUpperCase()
+          : fixtureId && homeTeam && awayTeam
+            ? 'OK'
+            : 'NO_DATA';
+
+      const result = runProductionEngine({
+        fixtureId,
+        homeTeam,
+        awayTeam,
+        teamPropBaselines,
+        matchBaselines,
+        liveStats,
+        marketOdds: sanitizedOdds,
+        edgeThreshold,
+        dataStatus: requestedDataStatus,
+      });
+
+      return res.json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('POST /api/production-engine/evaluate failed', msg);
+      return res.status(500).json({
+        ok: false,
+        decision: 'PASS',
+        auto_pass: true,
+        calculations_executed: false,
+        verdict: 'DECISION: PASS | REASON: Unpredictable / Production engine error.',
+        error: 'Failed to run production engine evaluation.',
+      });
+    }
+  });
+
+  /**
+   * Shared SSE writer for ApexStreamClient-compatible 4-stage frames.
+   * Respects `Last-Event-ID` resumption and stops cleanly if client disconnects.
+   */
+  const sendProductionEngineSse = (
+    req: Request,
+    res: Response,
+    events: Array<Record<string, unknown>>,
+  ) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const lastEventId = String(req.headers['last-event-id'] || '').trim();
+    let startIdx = 0;
+    if (lastEventId) {
+      const foundIdx = events.findIndex((evt) => String(evt.id || '') === lastEventId);
+      if (foundIdx >= 0 && foundIdx < events.length - 1) {
+        startIdx = foundIdx + 1;
+      }
+    }
+
+    let closed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+      }
+    });
+
+    res.write('retry: 2000\n\n');
+
+    const frames = events.slice(startIdx);
+    let idx = 0;
+    const writeNext = () => {
+      if (closed || res.writableEnded) return;
+      if (idx >= frames.length) {
+        res.write('event: done\ndata: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      const frame = frames[idx];
+      idx += 1;
+      const idLine = typeof frame.id === 'string' && frame.id ? `id: ${frame.id}\n` : '';
+      res.write(`${idLine}event: ${String(frame.stage || 'message')}\ndata: ${JSON.stringify(frame)}\n\n`);
+      if (frame.stage === 'verdict' || idx >= frames.length) {
+        res.end();
+        return;
+      }
+      setTimeout(writeNext, 25);
+    };
+
+    writeNext();
+  };
+
+  /**
+   * GET /api/fixtures/:id/edge-stream
+   * Streams the 4-stage Production Engine evaluation over SSE for ApexStreamClient.
+   */
+  app.get('/api/fixtures/:id/edge-stream', (req: Request, res: Response) => {
+    try {
+      const fixtureId = String(req.params.id || '').trim();
+      if (!fixtureId || fixtureId.length > 180 || !/^[a-zA-Z0-9_.:-]+$/.test(fixtureId)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Invalid fixture id.',
+        });
+      }
+
+      const rawThreshold = typeof req.query.threshold === 'string' ? Number(req.query.threshold) : NaN;
+      const edgeThreshold = Number.isFinite(rawThreshold)
+        ? Math.max(0.01, Math.min(0.25, rawThreshold))
+        : DEFAULT_EDGE_THRESHOLD;
+
+      const match = getMatchRecordById(fixtureId) as {
+        homeTeam?: string;
+        awayTeam?: string;
+        data_source?: string | null;
+        fetched_at?: string | null;
+        isLive?: boolean;
+        elapsedMinute?: number | null;
+        score?: { home?: number | null; away?: number | null };
+        stats?: Record<string, unknown>;
+      } | null;
+
+      const qHome = typeof req.query.homeTeam === 'string' ? req.query.homeTeam.trim().slice(0, 80) : '';
+      const qAway = typeof req.query.awayTeam === 'string' ? req.query.awayTeam.trim().slice(0, 80) : '';
+      const homeTeam = match?.homeTeam || qHome || '';
+      const awayTeam = match?.awayTeam || qAway || '';
+      const dataSource = match?.data_source || (homeTeam && awayTeam ? 'sqlite_history' : 'unavailable');
+      const fetchedAt = match?.fetched_at || null;
+
+      const teamPropBaselines = getTeamPropHistoricalBaselines({ homeTeam, awayTeam, limit: 25 });
+      const matchBaselines = getMatchGoalsAndCornersBaselines({ homeTeam, awayTeam, limit: 25 });
+      const marketOdds = getMarketOddsSnapshots({ fixtureId, group: 'ALL' });
+
+      const liveStats = match?.isLive
+        ? {
+            elapsed: match.elapsedMinute ?? null,
+            goals: match.score ? { home: match.score.home ?? null, away: match.score.away ?? null } : null,
+            shots: match.stats?.shots ?? null,
+            shotsOnTarget: match.stats?.shotsOnTarget ?? null,
+            corners: match.stats?.corners ?? null,
+            offsides: match.stats?.offsides ?? null,
+            fouls: match.stats?.fouls ?? null,
+            tackles: match.stats?.tackles ?? null,
+          }
+        : null;
+
+      const dataStatus = evaluateDataStatus({
+        hasData: Boolean(match || marketOdds.length > 0 || (homeTeam && awayTeam)),
+        dataSource,
+        fetchedAt,
+      });
+
+      const { events } = buildProductionStreamEvents({
+        fixtureId,
+        homeTeam,
+        awayTeam,
+        teamPropBaselines,
+        matchBaselines,
+        liveStats,
+        marketOdds,
+        edgeThreshold,
+        dataStatus,
+      });
+
+      return sendProductionEngineSse(req, res, events);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('GET /api/fixtures/:id/edge-stream failed', msg);
+      return sendProductionEngineSse(req, res, [
+        {
+          stage: 'verdict',
+          id: 'err-1',
+          timestamp: new Date().toISOString(),
+          verdict: 'ERROR',
+          rationale: 'DECISION: PASS | REASON: Failed to stream fixture edge evaluation.',
+        },
+      ]);
+    }
+  });
+
+  /**
+   * POST /api/production-engine/stream
+   * Accepts a fixture + optional odds payload and streams validated 4-stage SSE
+   * frames compatible with `ApexStreamClient`.
+   */
+  app.post('/api/production-engine/stream', (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const rawFixtureId = String(body.fixture_id ?? body.fixtureId ?? '').trim();
+      const fixtureId =
+        rawFixtureId && rawFixtureId.length <= 180 && /^[a-zA-Z0-9_.:-]+$/.test(rawFixtureId)
+          ? rawFixtureId
+          : '';
+      const homeTeam = typeof body.homeTeam === 'string' ? body.homeTeam.trim().slice(0, 80) : '';
+      const awayTeam = typeof body.awayTeam === 'string' ? body.awayTeam.trim().slice(0, 80) : '';
+      const rawThreshold = Number(body.edgeThreshold ?? body.threshold);
+      const edgeThreshold = Number.isFinite(rawThreshold)
+        ? Math.max(0.01, Math.min(0.25, rawThreshold))
+        : DEFAULT_EDGE_THRESHOLD;
+
+      const rawOddsInput = Array.isArray(body.marketOdds)
+        ? body.marketOdds
+        : Array.isArray(body.market_odds)
+          ? body.market_odds
+          : Array.isArray(body.odds)
+            ? body.odds
+            : null;
+
+      const sanitizedOdds = rawOddsInput
+        ? rawOddsInput.slice(0, 200).map((item) => {
+            const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+            return {
+              market_key: typeof row.market_key === 'string'
+                ? row.market_key.trim().toLowerCase().slice(0, 64)
+                : typeof row.marketKey === 'string'
+                  ? row.marketKey.trim().toLowerCase().slice(0, 64)
+                  : '',
+              market_name: typeof row.market_name === 'string' ? row.market_name.trim().slice(0, 80) : undefined,
+              line_value: row.line_value ?? row.lineValue ?? null,
+              over_odds: row.over_odds ?? row.overOdds ?? null,
+              under_odds: row.under_odds ?? row.underOdds ?? null,
+              is_locked: Boolean(row.is_locked ?? row.isLocked),
+              provider_source: typeof row.provider_source === 'string'
+                ? row.provider_source.trim().slice(0, 60)
+                : typeof row.providerSource === 'string'
+                  ? row.providerSource.trim().slice(0, 60)
+                  : 'request_payload',
+              provenance: typeof row.provenance === 'string' ? row.provenance.trim().slice(0, 80) : 'ingested_payload',
+            };
+          })
+        : fixtureId
+          ? getMarketOddsSnapshots({ fixtureId, group: 'ALL' })
+          : [];
+
+      const teamPropBaselines =
+        body.teamPropBaselines && typeof body.teamPropBaselines === 'object'
+          ? (body.teamPropBaselines as Record<string, unknown>)
+          : homeTeam && awayTeam
+            ? getTeamPropHistoricalBaselines({ homeTeam, awayTeam, limit: 25 })
+            : null;
+
+      const matchBaselines =
+        body.matchBaselines && typeof body.matchBaselines === 'object'
+          ? (body.matchBaselines as Record<string, unknown>)
+          : homeTeam && awayTeam
+            ? getMatchGoalsAndCornersBaselines({ homeTeam, awayTeam, limit: 25 })
+            : null;
+
+      const liveStats =
+        body.liveStats && typeof body.liveStats === 'object'
+          ? (body.liveStats as Record<string, unknown>)
+          : null;
+
+      const requestedDataStatus =
+        typeof body.dataStatus === 'string' && ['OK', 'UNVERIFIED', 'NO_DATA'].includes(body.dataStatus.toUpperCase())
+          ? body.dataStatus.toUpperCase()
+          : fixtureId && homeTeam && awayTeam
+            ? 'OK'
+            : 'NO_DATA';
+
+      const { events } = buildProductionStreamEvents({
+        fixtureId,
+        homeTeam,
+        awayTeam,
+        teamPropBaselines,
+        matchBaselines,
+        liveStats,
+        marketOdds: sanitizedOdds,
+        edgeThreshold,
+        dataStatus: requestedDataStatus,
+      });
+
+      return sendProductionEngineSse(req, res, events);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      logger.error('POST /api/production-engine/stream failed', msg);
+      return sendProductionEngineSse(req, res, [
+        {
+          stage: 'verdict',
+          id: 'err-1',
+          timestamp: new Date().toISOString(),
+          verdict: 'ERROR',
+          rationale: 'DECISION: PASS | REASON: Failed to stream production engine evaluation.',
+        },
+      ]);
     }
   });
 
@@ -2603,6 +3660,10 @@ async function startServer() {
     }
   });
 
+  // Ensure unknown /api/* endpoints return JSON 404 (not SPA HTML) and catch route exceptions cleanly
+  app.use('/api', jsonApiNotFoundHandler);
+  app.use(globalApiErrorHandler);
+
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
@@ -2750,6 +3811,10 @@ export class ErrorOverlay extends HTMLElement {
 
 process.on('unhandledRejection', (reason) => {
   logger.warn('Unhandled promise rejection caught', reason instanceof Error ? reason.message : String(reason));
+});
+
+process.on('uncaughtException', (err) => {
+  logger.error('Uncaught exception caught', err instanceof Error ? `${err.name}: ${err.message}` : String(err));
 });
 
 startServer();

@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "vitest run services/",
     "backfill:worldwide": "node scripts/backfillWorldwide.js",
     "backfill:history": "node scripts/backfillHistory.js",
     "fetch:history": "node scripts/fetchFreeCsvHistory.js",
@@ -33,7 +34,9 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.11.3",
-    "vite": "^8.3.0"
+    "vite": "^8.3.0",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

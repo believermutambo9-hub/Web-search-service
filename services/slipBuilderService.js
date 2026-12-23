@@ -36,16 +36,22 @@ import { APEX90_BRAND, logger } from './logger.js';
 import {
   ALL_MARKETS,
   MARKET_CATEGORIES,
+  TEAMS_PROPS_MARKETS,
   evaluateCatalogMarket,
   getMarketByIdOrName,
+  isTeamPropMarketKey,
 } from './marketCatalog.js';
 import {
   buildCanonicalMatchId,
+  getMarketOddsSnapshots,
   getScheduledUpcomingFromMemory,
+  getTeamPropHistoricalBaselines,
   logPredictionToMemory,
   normalizeTeamKey,
   teamsMatch,
 } from './memoryService.js';
+import { buildCanonicalMatchContext } from './matchContext.js';
+import { resolveStageConflicts, resolveTeamPropMarketConflict } from './resolveStageConflicts.js';
 import { runPacedBatch, sleepMs } from './providerPacer.js';
 import { searchWeb } from './webSearchService.js';
 import {
@@ -100,6 +106,7 @@ const VALID_MARKET_MODES = new Set([
   'corners_cards',
   'corners',
   'cards',
+  'teams_props',
   ...CATALOG_CATEGORY_IDS,
 ]);
 
@@ -136,6 +143,7 @@ function computePoissonGrid(lambdaHome, lambdaAway) {
 
 export function normalizeSlipMarketMode(raw) {
   const clean = String(raw || 'safest_overall').trim().toLowerCase();
+  if (clean === 'teams_props' || clean === 'team_props' || clean === 'teams') return 'teams_props';
   if (VALID_MARKET_MODES.has(clean)) return clean;
   if (clean.includes('player')) return 'player_props';
   if (clean.includes('shot') || clean.includes('tackle') || clean.includes('foul')) return 'shots_tackles_fouls';
@@ -608,6 +616,130 @@ export function calculateEmpiricalMarkets({
     };
   }
 
+  // Strict TEAMS_PROPS (27-market) mode gated by resolveStageConflicts (Zero Guesses / PASS)
+  if (mode === 'teams_props' || (resolvedTargetSpec && isTeamPropMarketKey(resolvedTargetSpec.id))) {
+    const fixtureIdForProps = String(
+      matchContext?.matchId ||
+        matchContext?.fixtureId ||
+        buildCanonicalMatchId({ date: kickoffUtc, homeTeam, awayTeam }),
+    );
+    const baselines =
+      matchContext?.stage1_historical?.team_prop_baselines ||
+      getTeamPropHistoricalBaselines({ homeTeam, awayTeam, limit: 25 });
+    const storedSnapshots = getMarketOddsSnapshots({
+      fixtureId: fixtureIdForProps,
+      group: 'TEAMS_PROPS',
+    });
+    const enrichedCtx = buildCanonicalMatchContext({
+      fixtureId: fixtureIdForProps,
+      baseContext: matchContext,
+      historicalBaselines: baselines,
+      oddsSnapshots: storedSnapshots,
+    });
+    const conflictAudit = resolveStageConflicts({
+      matchContext: enrichedCtx,
+      dataStatus: matchContext?.dataStatus || 'OK',
+      isCompleteCheck: true,
+      requestedMarketKey: resolvedTargetSpec?.market_key || resolvedTargetSpec?.id || null,
+    });
+
+    const targetKeys = resolvedTargetSpec && isTeamPropMarketKey(resolvedTargetSpec.id)
+      ? [resolvedTargetSpec.market_key || resolvedTargetSpec.id]
+      : TEAMS_PROPS_MARKETS.map((m) => m.market_key);
+
+    const openCandidates = [];
+    const lockedReasons = [];
+    for (const key of targetKeys) {
+      const guard = resolveTeamPropMarketConflict({
+        marketKey: key,
+        stage1Baselines: enrichedCtx.stage1_historical.team_prop_baselines,
+        stage2TeamPropMarkets: enrichedCtx.stage2_api.team_prop_markets,
+        dataStatus: matchContext?.dataStatus || 'OK',
+      });
+      if (!guard.autoPublishAllowed) {
+        if (guard.reasons[0]) lockedReasons.push(`${key}: ${guard.reasons[0]}`);
+        continue;
+      }
+      const mkt = enrichedCtx.stage2_api.team_prop_markets.find((m) => m.market_key === key);
+      if (!mkt) continue;
+      for (const lineObj of mkt.lines || []) {
+        if (lineObj.is_locked || lineObj.over_odds === null || lineObj.under_odds === null) continue;
+        const pOver = Number((clamp(poissonTailGe(Math.ceil(lineObj.line_value + 0.0001), guard.baselineValue), 0.12, 0.92) * 100).toFixed(1));
+        const pUnder = Number((100 - pOver).toFixed(1));
+        const pickOver = pOver >= pUnder;
+        const bestProb = pickOver ? pOver : pUnder;
+        openCandidates.push({
+          group: 'teams_props',
+          market: mkt.name,
+          market_key: mkt.market_key,
+          line_value: lineObj.line_value,
+          selection: `${pickOver ? 'Over' : 'Under'} ${lineObj.line_value} (${mkt.side_scope})`,
+          rawEmpiricalHitRate: bestProb,
+          empiricalHitRate: bestProb,
+          calibrationOffset: 0,
+          effectiveMinBar: minHitRate,
+          rankingScore: bestProb,
+          odds: pickOver ? lineObj.over_odds : lineObj.under_odds,
+          provider_source: lineObj.provider_source,
+          provenance: lineObj.provenance,
+          rationale: `Verified ${mkt.provider_source} odds + SQLite baseline ${guard.baselineValue} (${guard.sampleCount} samples).`,
+        });
+      }
+    }
+
+    if (openCandidates.length === 0) {
+      return {
+        bestPick: null,
+        predictable: false,
+        verdictAction: 'PASS',
+        status: 'LOCKED',
+        unavailableBadge: 'LOCKED / PASS',
+        unavailableReason:
+          lockedReasons[0] ||
+          `PASS / LOCKED — No TEAMS_PROPS lines cleared both verified provider odds and historical baseline gates for ${homeTeam} vs ${awayTeam}.`,
+        stageConflicts: conflictAudit,
+        expectedGoals: {
+          home: Number(lambdaHome.toFixed(2)),
+          away: Number(lambdaAway.toFixed(2)),
+        },
+        elo: {
+          homeElo: eloEdge.homeElo,
+          awayElo: eloEdge.awayElo,
+          homeDelta5: eloEdge.homeDelta5,
+          awayDelta5: eloEdge.awayDelta5,
+          homeTrend: eloEdge.homeTrend,
+          awayTrend: eloEdge.awayTrend,
+        },
+        exactScoreTop3: poisson.exactScoreTop3 || [],
+        alternatives: [],
+        allModeBest: null,
+      };
+    }
+
+    openCandidates.sort((a, b) => b.rankingScore - a.rankingScore);
+    const qualifiedProps = openCandidates.filter((c) => c.empiricalHitRate >= c.effectiveMinBar);
+    return {
+      bestPick: qualifiedProps[0] || null,
+      predictable: qualifiedProps.length > 0,
+      stageConflicts: conflictAudit,
+      expectedGoals: {
+        home: Number(lambdaHome.toFixed(2)),
+        away: Number(lambdaAway.toFixed(2)),
+      },
+      elo: {
+        homeElo: eloEdge.homeElo,
+        awayElo: eloEdge.awayElo,
+        homeDelta5: eloEdge.homeDelta5,
+        awayDelta5: eloEdge.awayDelta5,
+        homeTrend: eloEdge.homeTrend,
+        awayTrend: eloEdge.awayTrend,
+      },
+      exactScoreTop3: poisson.exactScoreTop3 || [],
+      alternatives: qualifiedProps.slice(1, 3),
+      allModeBest: openCandidates[0] || null,
+    };
+  }
+
   // Category-level evaluation for the 7 catalog categories
   if (CATALOG_CATEGORY_IDS.has(mode)) {
     const catMarkets = ALL_MARKETS.filter((m) => m.categoryId === mode);
@@ -780,38 +912,41 @@ export function calculateEmpiricalMarkets({
   };
 }
 
-function isStrictUpcomingFixture(fixture, targetDate, strictDateOnly, activeLiveKeys) {
+function isStrictUpcomingFixture(fixture, targetDate, strictDateOnly, activeLiveKeys, opts = {}) {
   const home = String(fixture?.homeTeam || '').trim();
   const away = String(fixture?.awayTeam || '').trim();
-  if (!home || !away) return { ok: false, reason: 'missing_teams' };
+  if (!home || !away) return { ok: false, reason: 'missing_teams', bucket: 'quarantined' };
 
   const statusUpper = String(fixture?.status || '').trim().toUpperCase();
   if (BLOCKED_FIXTURE_STATUSES.has(statusUpper)) {
-    return { ok: false, reason: `status_${statusUpper.toLowerCase()}` };
+    return { ok: false, reason: `status_${statusUpper.toLowerCase()}`, bucket: 'live_or_ft' };
   }
   if (fixture?.score !== null && fixture?.score !== undefined && String(fixture.score).trim() !== '') {
-    return { ok: false, reason: 'already_has_score' };
+    return { ok: false, reason: 'already_has_score', bucket: 'live_or_ft' };
   }
 
   const pairKey = buildMatchPairKey(home, away);
   const revPairKey = buildMatchPairKey(away, home);
   if (activeLiveKeys.has(pairKey) || activeLiveKeys.has(revPairKey)) {
-    return { ok: false, reason: 'currently_live_or_finished' };
+    return { ok: false, reason: 'currently_live_or_finished', bucket: 'live_or_ft' };
   }
 
   const utcStr = String(fixture?.utcDate || '').trim();
   const kickoffMs = Date.parse(utcStr);
   if (!utcStr || Number.isNaN(kickoffMs)) {
-    return { ok: false, reason: 'missing_valid_kickoff' };
+    return { ok: false, reason: 'missing_valid_kickoff', bucket: 'quarantined' };
   }
   if (kickoffMs <= Date.now() - 5 * 60_000) {
-    return { ok: false, reason: 'kickoff_already_passed' };
+    return { ok: false, reason: 'kickoff_already_passed', bucket: 'live_or_ft' };
   }
 
   const dtObj = new Date(kickoffMs);
   const fixtureDateIso = formatZambiaDate(dtObj);
   if (strictDateOnly && targetDate && fixtureDateIso !== targetDate) {
-    return { ok: false, reason: 'outside_requested_date' };
+    return { ok: false, reason: 'outside_requested_date', bucket: 'window' };
+  }
+  if (Number.isFinite(opts?.maxKickoffMs) && kickoffMs > opts.maxKickoffMs) {
+    return { ok: false, reason: 'outside_window_hours', bucket: 'window' };
   }
 
   return { ok: true, fixtureDateIso, kickoffIso: dtObj.toISOString() };
@@ -841,8 +976,15 @@ function parseWebFixtureCandidates(searchResult, fallbackDate) {
   return out;
 }
 
+const SLIP_GATE_THRESHOLDS = {
+  STRICT: { certainty: Math.max(76, MIN_PREDICTABLE_CERTAINTY), minWeighted: 8 },
+  RELAXED: { certainty: 65, minWeighted: 6 },
+};
+
 /**
- * Generates an Apex 90 5-Game or 10-Game High-Confidence Bet Slip.
+ * Generates an Apex 90 High-Confidence Bet Slip with reconciled diagnostics,
+ * partial coverage support, configurable STRICT/RELAXED fallback gate, and
+ * widening controls (windowHours / includeAllTrackedLeagues).
  * @param {{
  *   size?: number;
  *   date?: string;
@@ -851,9 +993,14 @@ function parseWebFixtureCandidates(searchResult, fallbackDate) {
  *   targetMarket?: string;
  *   minHitRate?: number;
  *   bypassCache?: boolean;
+ *   gateMode?: 'STRICT' | 'RELAXED' | string;
+ *   allowRelaxedFallback?: boolean;
+ *   windowHours?: number;
+ *   autoWidenWindow?: boolean;
+ *   includeAllTrackedLeagues?: boolean;
  * }} [params]
  */
-export async function generateHighConfidenceSlip({
+async function generateHighConfidenceSlipForWindow({
   size = 5,
   date = '',
   leagues = [],
@@ -861,17 +1008,43 @@ export async function generateHighConfidenceSlip({
   targetMarket = '',
   minHitRate = 0,
   bypassCache = false,
+  gateMode = 'STRICT',
+  allowRelaxedFallback = true,
+  windowHours = 48,
+  includeAllTrackedLeagues = undefined,
 } = {}) {
   const parsedSize = Math.round(Number(size));
   const requestedSize = Number.isFinite(parsedSize) && parsedSize >= 1 ? parsedSize : 5;
   const cleanDateProvided = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim());
   const targetDate = cleanDateProvided ? date.trim() : formatZambiaDate();
   const dailyWindow = getZambiaDailyWindow(targetDate);
-  const leagueFilters = Array.isArray(leagues)
+  const rawLeagueFilters = Array.isArray(leagues)
     ? leagues.map((l) => String(l || '').trim()).filter(Boolean)
     : typeof leagues === 'string' && leagues.trim()
       ? leagues.split(',').map((l) => l.trim()).filter(Boolean)
       : [];
+  const effectiveIncludeAllLeagues =
+    typeof includeAllTrackedLeagues === 'boolean'
+      ? includeAllTrackedLeagues
+      : rawLeagueFilters.length === 0;
+  const leagueFilters = effectiveIncludeAllLeagues ? [] : rawLeagueFilters;
+
+  const normalizedGateMode =
+    String(gateMode || 'STRICT').trim().toUpperCase() === 'RELAXED' ? 'RELAXED' : 'STRICT';
+  const effectiveAllowFallback =
+    normalizedGateMode === 'RELAXED' ? true : Boolean(allowRelaxedFallback);
+
+  const parsedWindowHours = Number(windowHours);
+  const effectiveWindowHours = Number.isFinite(parsedWindowHours)
+    ? clamp(Math.round(parsedWindowHours), 6, 168)
+    : 48;
+  const maxKickoffMs = cleanDateProvided
+    ? undefined
+    : Date.now() + effectiveWindowHours * 3600_000;
+  const extraDaysToFetch = cleanDateProvided
+    ? 0
+    : Math.min(7, Math.max(1, Math.ceil(effectiveWindowHours / 24)));
+
   const rawModeTrim = String(marketMode || 'safest_overall').trim();
   const resolvedTargetSpec = targetMarket
     ? getMarketByIdOrName(targetMarket)
@@ -887,9 +1060,13 @@ export async function generateHighConfidenceSlip({
     targetDate,
     strictDate: cleanDateProvided,
     leagueFilters: leagueFilters.map((l) => l.toLowerCase()).sort(),
+    effectiveIncludeAllLeagues,
     normalizedMode,
     targetMarket: resolvedTargetSpec?.id || '',
     effectiveMinHitRate,
+    normalizedGateMode,
+    effectiveAllowFallback,
+    effectiveWindowHours,
   });
 
   if (!bypassCache && slipCache.has(cacheKey)) {
@@ -906,20 +1083,23 @@ export async function generateHighConfidenceSlip({
       new Promise((resolve) => setTimeout(() => resolve(fallbackValue), ms)),
     ]);
 
-  const nextDayIso = addDaysIso(targetDate, 1);
-  const dayTwoIso = addDaysIso(targetDate, 2);
-
   // 1. Gather upcoming candidate fixtures concurrently from Football APIs, ESPN global slate & SQLite
+  const espnDayPromises = [
+    withTimeout(fetchEspnUpcomingFixturesGlobal({ date: targetDate, leagues: leagueFilters, limit: 120 }), 10000, []),
+  ];
+  if (!cleanDateProvided) {
+    for (let d = 1; d <= Math.min(extraDaysToFetch, 2); d += 1) {
+      espnDayPromises.push(
+        withTimeout(fetchEspnUpcomingFixturesGlobal({ date: addDaysIso(targetDate, d), leagues: leagueFilters, limit: 80 }), 10000, []),
+      );
+    }
+  }
+
   const discoveryPromises = [
-    withTimeout(fetchEspnUpcomingFixturesGlobal({ date: targetDate, leagues: leagueFilters, limit: 120 }), 4500, []),
-    ...(cleanDateProvided
-      ? []
-      : [
-          withTimeout(fetchEspnUpcomingFixturesGlobal({ date: nextDayIso, leagues: leagueFilters, limit: 80 }), 4500, []),
-        ]),
-    withTimeout(getFixturesAndLiveScores({ date: targetDate, league: leagueFilters[0] || '', bypassCache }), 4000, null),
-    withTimeout(listUpcomingMatches({ limit: 80, refresh: false }), 2500, []),
-    Promise.resolve(getScheduledUpcomingFromMemory({ fromDate: targetDate, limit: 120 })),
+    ...espnDayPromises,
+    withTimeout(getFixturesAndLiveScores({ date: targetDate, league: leagueFilters[0] || '', bypassCache }), 8000, null),
+    withTimeout(listUpcomingMatches({ limit: 80, refresh: false }), 4000, []),
+    Promise.resolve(getScheduledUpcomingFromMemory({ fromDate: targetDate, limit: 160 })),
   ];
 
   const discoverySettled = await Promise.allSettled(discoveryPromises);
@@ -963,7 +1143,7 @@ export async function generateHighConfidenceSlip({
         rawPool.push(item);
       }
       if (Array.isArray(val.sources)) {
-        val.sources.forEach(addSource);
+        val.sources.slice(0, 4).forEach(addSource);
       }
     }
   }
@@ -982,62 +1162,102 @@ export async function generateHighConfidenceSlip({
     activeLiveKeys.add(buildMatchPairKey(lm.homeTeam, lm.awayTeam));
   }
 
-  // Deduplicate & apply strict upcoming kickoff/status filter + optional league filter
+  // Reconciled discovery buckets keyed by unique fixture pair so every discovered fixture lands in exactly one bucket
   const dedupedUpcoming = new Map();
-  let blockedLiveOrStarted = 0;
+  const excludedLiveOrFtKeys = new Set();
+  const excludedByWindowKeys = new Set();
+  const excludedByLeagueKeys = new Set();
+  const quarantinedDiscoveryKeys = new Set();
+  const seenRawPairs = new Set();
+  let rawFeedRecords = 0;
+  let duplicatesMerged = 0;
+
+  const removeFromExcluded = (key) => {
+    excludedLiveOrFtKeys.delete(key);
+    excludedByWindowKeys.delete(key);
+    excludedByLeagueKeys.delete(key);
+    quarantinedDiscoveryKeys.delete(key);
+  };
 
   const ingestCandidate = (fix) => {
-    if (leagueFilters.length > 0) {
-      const compLower = String(fix.competition || '').toLowerCase();
-      const matchesLeague = leagueFilters.some((lf) => compLower.includes(lf.toLowerCase()));
-      if (!matchesLeague) return;
+    rawFeedRecords += 1;
+    const hRaw = String(fix?.homeTeam || '').trim();
+    const aRaw = String(fix?.awayTeam || '').trim();
+    const pairKey = hRaw && aRaw
+      ? buildMatchPairKey(hRaw, aRaw)
+      : `__invalid_${rawFeedRecords}`;
+
+    if (seenRawPairs.has(pairKey)) {
+      duplicatesMerged += 1;
+    } else {
+      seenRawPairs.add(pairKey);
     }
 
-    const check = isStrictUpcomingFixture(fix, targetDate, cleanDateProvided, activeLiveKeys);
-    if (!check.ok) {
-      if (
-        check.reason.startsWith('status_') ||
-        check.reason === 'already_has_score' ||
-        check.reason === 'currently_live_or_finished' ||
-        check.reason === 'kickoff_already_passed'
-      ) {
-        blockedLiveOrStarted += 1;
+    if (dedupedUpcoming.has(pairKey)) {
+      const existing = dedupedUpcoming.get(pairKey);
+      if (existing.provider === 'sqlite-memory' && fix.provider !== 'sqlite-memory') {
+        const upgradeCheck = isStrictUpcomingFixture(fix, targetDate, cleanDateProvided, activeLiveKeys, { maxKickoffMs });
+        if (upgradeCheck.ok) {
+          dedupedUpcoming.set(pairKey, {
+            ...fix,
+            utcDate: upgradeCheck.kickoffIso,
+            matchDate: upgradeCheck.fixtureDateIso,
+          });
+        }
       }
       return;
     }
 
-    const key = buildMatchPairKey(fix.homeTeam, fix.awayTeam);
-    if (!dedupedUpcoming.has(key)) {
-      dedupedUpcoming.set(key, {
-        ...fix,
-        utcDate: check.kickoffIso,
-        matchDate: check.fixtureDateIso,
-      });
-    } else {
-      const existing = dedupedUpcoming.get(key);
-      if (existing.provider === 'sqlite-memory' && fix.provider !== 'sqlite-memory') {
-        dedupedUpcoming.set(key, {
-          ...fix,
-          utcDate: check.kickoffIso,
-          matchDate: check.fixtureDateIso,
-        });
+    if (leagueFilters.length > 0) {
+      const compLower = String(fix.competition || '').toLowerCase();
+      const matchesLeague = leagueFilters.some((lf) => compLower.includes(lf.toLowerCase()));
+      if (!matchesLeague) {
+        if (!excludedLiveOrFtKeys.has(pairKey)) excludedByLeagueKeys.add(pairKey);
+        return;
       }
     }
+
+    const check = isStrictUpcomingFixture(fix, targetDate, cleanDateProvided, activeLiveKeys, { maxKickoffMs });
+    if (!check.ok) {
+      if (check.bucket === 'live_or_ft') {
+        excludedByWindowKeys.delete(pairKey);
+        excludedByLeagueKeys.delete(pairKey);
+        quarantinedDiscoveryKeys.delete(pairKey);
+        excludedLiveOrFtKeys.add(pairKey);
+      } else if (check.bucket === 'window') {
+        if (!excludedLiveOrFtKeys.has(pairKey)) excludedByWindowKeys.add(pairKey);
+      } else {
+        if (!excludedLiveOrFtKeys.has(pairKey) && !excludedByWindowKeys.has(pairKey)) {
+          quarantinedDiscoveryKeys.add(pairKey);
+        }
+      }
+      return;
+    }
+
+    removeFromExcluded(pairKey);
+    dedupedUpcoming.set(pairKey, {
+      ...fix,
+      utcDate: check.kickoffIso,
+      matchDate: check.fixtureDateIso,
+    });
   };
 
   for (const f of rawPool) ingestCandidate(f);
 
-  // Fetch day+2 ESPN slate only if day+0/day+1 didn't yield enough upcoming fixtures
-  if (!cleanDateProvided && dedupedUpcoming.size < requestedSize * 2) {
-    try {
-      const dayTwoFixtures = await withTimeout(
-        fetchEspnUpcomingFixturesGlobal({ date: dayTwoIso, leagues: leagueFilters, limit: 60 }),
-        3500,
-        [],
-      );
-      for (const f of dayTwoFixtures || []) ingestCandidate(f);
-    } catch {
-      // Non-fatal
+  // Fetch extra future days when thin slate & windowHours widens past day+2
+  if (!cleanDateProvided && dedupedUpcoming.size < requestedSize * 3 && extraDaysToFetch >= 3) {
+    for (let d = 3; d <= extraDaysToFetch; d += 1) {
+      try {
+        const extraFixtures = await withTimeout(
+          fetchEspnUpcomingFixturesGlobal({ date: addDaysIso(targetDate, d), leagues: leagueFilters, limit: 80 }),
+          10000,
+          [],
+        );
+        for (const f of extraFixtures || []) ingestCandidate(f);
+        if (dedupedUpcoming.size >= requestedSize * 4) break;
+      } catch {
+        // Non-fatal
+      }
     }
   }
 
@@ -1072,9 +1292,12 @@ export async function generateHighConfidenceSlip({
 
   const upcomingCandidates = [...dedupedUpcoming.values()]
     .sort((a, b) => Date.parse(a.utcDate) - Date.parse(b.utcDate))
-    .slice(0, 80);
+    .slice(0, 100);
 
-  const effectiveSlipCertainty = MIN_PREDICTABLE_CERTAINTY;
+  // Use RELAXED certainty threshold during discovery/pre-fetch when fallback is permitted so strong borderline games reach confirmation
+  const strictThreshold = SLIP_GATE_THRESHOLDS.STRICT;
+  const relaxedThreshold = SLIP_GATE_THRESHOLDS.RELAXED;
+  const effectiveSlipCertainty = effectiveAllowFallback ? relaxedThreshold.certainty : strictThreshold.certainty;
   const maxPerLeague = requestedSize >= 8 ? 3 : 2;
 
   // 2. First pass: concurrent historical + empirical evaluation across all discovered candidates
@@ -1109,6 +1332,7 @@ export async function generateHighConfidenceSlip({
   );
 
   const shortlist = [];
+  const unhydratedTail = [];
   const firstPassUnavailableReasons = [];
   for (const r of firstPassSettled) {
     if (r.status !== 'fulfilled' || !r.value) continue;
@@ -1117,7 +1341,12 @@ export async function generateHighConfidenceSlip({
       firstPassUnavailableReasons.push(marketEval.unavailableReason);
     }
     const chosen = marketEval.bestPick || marketEval.allModeBest;
-    if (!chosen) continue;
+    if (!chosen) {
+      if (readiness.homeSample < 3 || readiness.awaySample < 3) {
+        unhydratedTail.push({ fix, readiness, marketEval, chosen: null });
+      }
+      continue;
+    }
     shortlist.push({ fix, readiness, marketEval, chosen });
   }
 
@@ -1137,22 +1366,21 @@ export async function generateHighConfidenceSlip({
     return scoreB - scoreA;
   });
 
-  // 3. Live Context + Paced "Two Scouts, One Verdict" Pre-Match Gate on top shortlist matches
-  const confirmSlice = shortlist.slice(0, Math.min(shortlist.length, requestedSize + 5));
-  const confirmDeadlineMs = Date.now() + 4500;
+  // 3. Live Context + Paced "Two Scouts, One Verdict" Pre-Match Gate on top shortlist + unhydrated fixtures
+  const maxConfirm = Math.max(requestedSize * 4, 24);
+  const confirmSlice = [...shortlist, ...unhydratedTail].slice(0, maxConfirm);
+  const confirmDeadlineMs = Date.now() + 12000;
 
-  // Pre-fetch structured match contexts in paced chunks of 4 (180ms stagger, 3.5s overall cap)
+  // Hydrate ALL confirmSlice matches (especially those lacking local SQLite history) in paced chunks of 4
   const ctxMap = new Map();
-  const contextTargets = confirmSlice
-    .filter((item) => item.readiness.certaintyScore >= effectiveSlipCertainty - 10)
-    .slice(0, requestedSize + 3);
+  const contextTargets = confirmSlice.slice(0, maxConfirm);
 
   const preFetchContextsPromise = (async () => {
     for (let i = 0; i < contextTargets.length; i += 4) {
       if (Date.now() >= confirmDeadlineMs) break;
       if (i > 0) await sleepMs(180);
       const chunk = contextTargets.slice(i, i + 4);
-      const remainingMs = Math.max(800, confirmDeadlineMs - Date.now());
+      const remainingMs = Math.max(1200, confirmDeadlineMs - Date.now());
       await Promise.all(
         chunk.map(async ({ fix }) => {
           const ctx = await withTimeout(
@@ -1164,7 +1392,7 @@ export async function generateHighConfidenceSlip({
               bypassCache: Boolean(bypassCache),
               skipWebSearch: true,
             }),
-            Math.min(2200, remainingMs),
+            Math.min(4500, remainingMs),
             null,
           );
           ctxMap.set(buildMatchPairKey(fix.homeTeam, fix.awayTeam), ctx);
@@ -1275,9 +1503,13 @@ export async function generateHighConfidenceSlip({
     dailyWebRes.sources.slice(0, 4).forEach(addSource);
   }
 
-  // 4. Composite Slip Ranking (one leg per match, strict readiness >= 76 & >= 8 weighted matches, league diversity cap)
-  const qualifiedLegs = [];
+  // 4. Composite Slip Ranking — Two-tier STRICT / RELAXED fallback with hard abstains for missing/stale data
+  const strictQualifiedLegs = [];
+  const relaxedQualifiedLegs = [];
+  const abstainedLegs = [];
   const rejectedTrapGames = [];
+  let quarantinedAtEval = 0;
+  let excludedByGateCount = 0;
   const unavailableReasons = [...firstPassUnavailableReasons];
   const usedMatches = new Set();
   const usedMatchPairs = [];
@@ -1288,16 +1520,44 @@ export async function generateHighConfidenceSlip({
     if (marketEval.predictable === false && marketEval.unavailableReason) {
       unavailableReasons.push(marketEval.unavailableReason);
     }
-    const picked = marketEval.bestPick || marketEval.allModeBest;
-    if (!picked) continue;
 
-    if (!readiness.passed) {
-      rejectedTrapGames.push(`${fix.homeTeam} vs ${fix.awayTeam} (certainty=${readiness.certaintyScore}%, weighted=${readiness.homeWeightedSample}/${readiness.awayWeightedSample})`);
+    const minWeightedSample = Math.min(
+      Number(readiness.homeWeightedSample || 0),
+      Number(readiness.awayWeightedSample || 0),
+    );
+    const hasMissingOrStaleData =
+      readiness.homeSample < 1 ||
+      readiness.awaySample < 1 ||
+      minWeightedSample < 1 ||
+      marketEval.predictable === false;
+
+    const picked = marketEval.bestPick || marketEval.allModeBest;
+    if (hasMissingOrStaleData || !picked) {
+      quarantinedAtEval += 1;
+      const dataGaps = [];
+      if (readiness.homeSample < 1) dataGaps.push('missing_home_history');
+      if (readiness.awaySample < 1) dataGaps.push('missing_away_history');
+      if (minWeightedSample < 1) dataGaps.push('stale_or_insufficient_weighted_sample');
+      if (marketEval.predictable === false) dataGaps.push('market_stats_unavailable');
+      if (!picked) dataGaps.push('no_verified_market_pick');
+      const abstainReason =
+        marketEval.unavailableReason ||
+        readiness.reasons?.[0] ||
+        'Missing or stale verified inputs';
+      abstainedLegs.push({
+        status: 'ABSTAIN',
+        homeTeam: fix.homeTeam,
+        awayTeam: fix.awayTeam,
+        competition: ctx?.competition || fix.competition,
+        kickoffUtc: ctx?.kickoffUtc || fix.utcDate,
+        reason: abstainReason,
+        data_gaps: dataGaps,
+      });
       logger.predict(
         `${fix.homeTeam} vs ${fix.awayTeam}`,
-        `Excluded from slip (${readiness.reasons[0] || `certainty ${readiness.certaintyScore}% < ${effectiveSlipCertainty}%`})`,
+        'Quarantined (missing/stale history or unavailable market stats — hard ABSTAIN)',
         `${readiness.certaintyScore}%`,
-        'SLIP_GATE_REJECT',
+        'SLIP_HARD_ABSTAIN',
       );
       continue;
     }
@@ -1307,8 +1567,37 @@ export async function generateHighConfidenceSlip({
       (p) => teamsMatch(p.homeTeam, fix.homeTeam) && teamsMatch(p.awayTeam, fix.awayTeam),
     );
     if (usedMatches.has(pairKey) || isFuzzyDup) continue;
-    usedMatches.add(pairKey);
-    usedMatchPairs.push({ homeTeam: fix.homeTeam, awayTeam: fix.awayTeam });
+
+    const passesStrict =
+      readiness.certaintyScore >= strictThreshold.certainty &&
+      minWeightedSample >= strictThreshold.minWeighted &&
+      readiness.passed;
+    const passesRelaxed =
+      readiness.certaintyScore >= relaxedThreshold.certainty &&
+      minWeightedSample >= relaxedThreshold.minWeighted;
+
+    const gateTier =
+      normalizedGateMode === 'STRICT' && passesStrict
+        ? 'STRICT'
+        : normalizedGateMode === 'RELAXED' && passesStrict
+          ? 'STRICT'
+          : effectiveAllowFallback && passesRelaxed
+            ? 'RELAXED'
+            : null;
+
+    if (!gateTier) {
+      excludedByGateCount += 1;
+      rejectedTrapGames.push(
+        `${fix.homeTeam} vs ${fix.awayTeam} (certainty=${readiness.certaintyScore}%, weighted=${readiness.homeWeightedSample}/${readiness.awayWeightedSample})`
+      );
+      logger.predict(
+        `${fix.homeTeam} vs ${fix.awayTeam}`,
+        `Excluded from slip (${readiness.reasons[0] || `certainty ${readiness.certaintyScore}% / weighted ${minWeightedSample.toFixed(1)}`})`,
+        `${readiness.certaintyScore}%`,
+        'SLIP_GATE_REJECT',
+      );
+      continue;
+    }
 
     const calApplied = applyCalibrationAdjustment({
       market: picked.market,
@@ -1320,6 +1609,7 @@ export async function generateHighConfidenceSlip({
     });
 
     if (picked.empiricalHitRate < calApplied.effectiveMinBar) {
+      excludedByGateCount += 1;
       logger.predict(
         `${fix.homeTeam} vs ${fix.awayTeam}`,
         `Excluded ${picked.selection} (${picked.empiricalHitRate}% < calibrated min ${calApplied.effectiveMinBar}%)`,
@@ -1328,6 +1618,9 @@ export async function generateHighConfidenceSlip({
       );
       continue;
     }
+
+    usedMatches.add(pairKey);
+    usedMatchPairs.push({ homeTeam: fix.homeTeam, awayTeam: fix.awayTeam });
 
     const h2hSampleStrength = Math.min(100, readiness.h2hCount * 16.67);
     const empiricalHitRate = picked.empiricalHitRate;
@@ -1345,7 +1638,8 @@ export async function generateHighConfidenceSlip({
       awayTeam: fix.awayTeam,
     });
 
-    qualifiedLegs.push({
+    const isBelowThreshold = gateTier === 'RELAXED';
+    const legRecord = {
       matchId: canonicalMatchId,
       match: `${fix.homeTeam} vs ${fix.awayTeam}`,
       homeTeam: fix.homeTeam,
@@ -1361,6 +1655,11 @@ export async function generateHighConfidenceSlip({
       certaintyScore: readiness.certaintyScore,
       appliedPenalties: readiness.appliedPenalties,
       slipScore,
+      gate_tier: gateTier,
+      below_threshold: isBelowThreshold,
+      threshold_note: isBelowThreshold
+        ? `Below STRICT threshold (certainty>=${strictThreshold.certainty} & weighted>=${strictThreshold.minWeighted}); included via RELAXED gate (certainty>=${relaxedThreshold.certainty} & weighted>=${relaxedThreshold.minWeighted}).`
+        : null,
       sampleDepth: {
         homeMatches: readiness.homeSample,
         awayMatches: readiness.awaySample,
@@ -1374,32 +1673,48 @@ export async function generateHighConfidenceSlip({
       structuredProvider: ctx?.structuredProvider || fix.provider || 'espn-soccer-api',
       rationale: picked.rationale,
       alternatives: marketEval.alternatives,
-    });
+    };
+
+    if (gateTier === 'STRICT') strictQualifiedLegs.push(legRecord);
+    else relaxedQualifiedLegs.push(legRecord);
   }
 
-  qualifiedLegs.sort((a, b) => b.slipScore - a.slipScore);
+  strictQualifiedLegs.sort((a, b) => b.slipScore - a.slipScore);
+  relaxedQualifiedLegs.sort((a, b) => b.slipScore - a.slipScore);
+
+  // Also count first-pass shortlist items that were NOT in confirmSlice into excluded_by_gate so counters are transparent
+  const evaluatedInConfirm = confirmedSettled.filter((r) => r.status === 'fulfilled' && r.value).length;
+  const skippedBeyondConfirm = Math.max(0, upcomingCandidates.length - evaluatedInConfirm);
 
   // Enforce strict league diversity cap: max 2 legs per league on <=5 slip, max 3 on >=8 slip
+  // Fill STRICT legs first, then RELAXED fallback legs if enabled and slip still has open slots
   const selectedRaw = [];
   const leagueCounts = new Map();
   let leagueCappedCount = 0;
 
-  for (const leg of qualifiedLegs) {
-    if (selectedRaw.length >= requestedSize) break;
-    const lgKey = normalizeLeagueKey(leg.competition).toLowerCase();
-    const curCount = leagueCounts.get(lgKey) || 0;
-    if (curCount >= maxPerLeague) {
-      leagueCappedCount += 1;
-      logger.predict(
-        leg.match,
-        `League diversity cap (${curCount}/${maxPerLeague} in ${leg.competition})`,
-        `${leg.empiricalHitRate}%`,
-        'LEAGUE_CAP_SKIP',
-      );
-      continue;
+  const trySelectFromTier = (tierLegs) => {
+    for (const leg of tierLegs) {
+      if (selectedRaw.length >= requestedSize) break;
+      const lgKey = normalizeLeagueKey(leg.competition).toLowerCase();
+      const curCount = leagueCounts.get(lgKey) || 0;
+      if (curCount >= maxPerLeague) {
+        leagueCappedCount += 1;
+        logger.predict(
+          leg.match,
+          `League diversity cap (${curCount}/${maxPerLeague} in ${leg.competition})`,
+          `${leg.empiricalHitRate}%`,
+          'LEAGUE_CAP_SKIP',
+        );
+        continue;
+      }
+      leagueCounts.set(lgKey, curCount + 1);
+      selectedRaw.push(leg);
     }
-    leagueCounts.set(lgKey, curCount + 1);
-    selectedRaw.push(leg);
+  };
+
+  trySelectFromTier(strictQualifiedLegs);
+  if (selectedRaw.length < requestedSize && effectiveAllowFallback) {
+    trySelectFromTier(relaxedQualifiedLegs);
   }
 
   const selectedLegs = selectedRaw.map((leg, index) => ({
@@ -1408,10 +1723,21 @@ export async function generateHighConfidenceSlip({
   }));
 
   const qualifiedCount = selectedLegs.length;
+  const strictSelectedCount = selectedLegs.filter((l) => l.gate_tier === 'STRICT').length;
+  const relaxedSelectedCount = selectedLegs.filter((l) => l.gate_tier === 'RELAXED').length;
+  const coverageStatus =
+    qualifiedCount >= requestedSize ? 'FULL' : qualifiedCount > 0 ? 'PARTIAL' : 'EMPTY';
+  const gateModeUsed =
+    relaxedSelectedCount > 0 && strictSelectedCount > 0
+      ? 'MIXED'
+      : relaxedSelectedCount > 0
+        ? 'RELAXED'
+        : normalizedGateMode;
+
   const dateCompact = targetDate.replace(/-/g, '');
   const hashDigest = crypto
     .createHash('sha1')
-    .update(`${targetDate}:${requestedSize}:${normalizedMode}:${selectedLegs.map((l) => l.matchId).join('|')}`)
+    .update(`${targetDate}:${requestedSize}:${normalizedMode}:${gateModeUsed}:${selectedLegs.map((l) => l.matchId).join('|')}`)
     .digest('hex')
     .slice(0, 6)
     .toUpperCase();
@@ -1438,31 +1764,95 @@ export async function generateHighConfidenceSlip({
       ? Number(selectedLegs.reduce((prod, l) => prod * l.fairOdds, 1).toFixed(2))
       : 0;
 
+  // Reconciled diagnostics object
+  const discoveryExcludedLive = excludedLiveOrFtKeys.size;
+  const discoveryExcludedWindow = excludedByWindowKeys.size;
+  const discoveryExcludedLeague = excludedByLeagueKeys.size;
+  const discoveryQuarantined = quarantinedDiscoveryKeys.size;
+  const upcomingEligible = dedupedUpcoming.size;
+  const discoveredTotal =
+    upcomingEligible +
+    discoveryExcludedLive +
+    discoveryExcludedWindow +
+    discoveryExcludedLeague +
+    discoveryQuarantined;
+
+  const diagnostics = {
+    discovered_total: discoveredTotal,
+    raw_feed_records: rawFeedRecords,
+    duplicates_merged: duplicatesMerged,
+    upcoming_eligible: upcomingEligible,
+    excluded_live_or_ft: discoveryExcludedLive,
+    excluded_by_window: discoveryExcludedWindow,
+    excluded_by_league: discoveryExcludedLeague,
+    excluded_by_gate: excludedByGateCount,
+    skipped_beyond_shortlist: skippedBeyondConfirm,
+    quarantined: discoveryQuarantined + quarantinedAtEval,
+    quarantined_discovery: discoveryQuarantined,
+    quarantined_data_abstain: quarantinedAtEval,
+    league_capped: leagueCappedCount,
+    strict_qualified: strictQualifiedLegs.length,
+    relaxed_qualified: relaxedQualifiedLegs.length,
+    strict_selected: strictSelectedCount,
+    relaxed_selected: relaxedSelectedCount,
+    reconciled_discovery_ok:
+      discoveredTotal ===
+      upcomingEligible + discoveryExcludedLive + discoveryExcludedWindow + discoveryExcludedLeague + discoveryQuarantined,
+  };
+
   const uniqueUnavailable = [...new Set(unavailableReasons)];
-  let shortfallNote = null;
-  if (qualifiedCount === 0 && uniqueUnavailable.length > 0) {
-    shortfallNote = uniqueUnavailable[0];
-  } else if (qualifiedCount < requestedSize) {
-    const gapReasons = [];
-    if (upcomingCandidates.length < requestedSize) {
-      gapReasons.push(`only ${upcomingCandidates.length} upcoming fixtures discovered across feeds`);
+  let shortfallReason = null;
+  if (coverageStatus === 'EMPTY') {
+    const emptyReasons = [];
+    if (upcomingEligible === 0) {
+      emptyReasons.push(`0 upcoming eligible fixtures in ${effectiveWindowHours}h window`);
     }
-    if (rejectedTrapGames.length > 0) {
-      gapReasons.push(`${rejectedTrapGames.length} excluded by strict certainty >=${effectiveSlipCertainty}% & weighted >=8 gate`);
+    if (excludedByGateCount > 0) {
+      emptyReasons.push(`${excludedByGateCount} excluded by ${effectiveAllowFallback ? 'RELAXED' : 'STRICT'} certainty/weighted gate`);
+    }
+    if (diagnostics.quarantined > 0) {
+      emptyReasons.push(`${diagnostics.quarantined} quarantined for missing/stale inputs`);
+    }
+    if (discoveryExcludedLive > 0) {
+      emptyReasons.push(`${discoveryExcludedLive} live/finished excluded`);
+    }
+    if (uniqueUnavailable.length > 0) {
+      emptyReasons.push(uniqueUnavailable[0]);
+    }
+    shortfallReason =
+      emptyReasons.length > 0
+        ? `No qualifying fixtures found: ${emptyReasons.join(', ')}. ${
+            effectiveWindowHours >= 168
+              ? 'Try enabling RELAXED fallback or checking back closer to kickoff.'
+              : 'Try widening windowHours or enabling all tracked leagues.'
+          }`
+        : 'No upcoming fixtures passed verification gates right now.';
+  } else if (coverageStatus === 'PARTIAL') {
+    const gapReasons = [];
+    if (upcomingEligible < requestedSize) {
+      gapReasons.push(`only ${upcomingEligible} upcoming fixtures eligible in ${effectiveWindowHours}h window`);
+    }
+    if (excludedByGateCount > 0) {
+      gapReasons.push(`${excludedByGateCount} excluded by gate`);
+    }
+    if (diagnostics.quarantined > 0) {
+      gapReasons.push(`${diagnostics.quarantined} quarantined (missing/stale data)`);
     }
     if (leagueCappedCount > 0) {
       gapReasons.push(`${leagueCappedCount} skipped by league diversity cap (max ${maxPerLeague}/league)`);
     }
-    if (blockedLiveOrStarted > 0) {
-      gapReasons.push(`${blockedLiveOrStarted} already finished/live excluded`);
+    if (relaxedSelectedCount > 0) {
+      gapReasons.push(`${relaxedSelectedCount} filled via RELAXED fallback (flagged below STRICT threshold)`);
     }
     if (uniqueUnavailable.length > 0) {
       gapReasons.push(uniqueUnavailable[0]);
     }
-    shortfallNote =
-      `Generated ${qualifiedCount} of ${requestedSize} requested legs` +
+    shortfallReason =
+      `Partial slip: ${qualifiedCount}/${requestedSize} legs qualified` +
       (gapReasons.length > 0 ? ` (${gapReasons.join(', ')})` : '') +
       '.';
+  } else if (relaxedSelectedCount > 0) {
+    shortfallReason = `${relaxedSelectedCount} of ${qualifiedCount} legs used RELAXED fallback gate (certainty>=${relaxedThreshold.certainty} & weighted>=${relaxedThreshold.minWeighted}) and are flagged below STRICT threshold.`;
   }
 
   // 5. Archive every qualified leg automatically into SQLite prediction_ledger
@@ -1484,7 +1874,7 @@ export async function generateHighConfidenceSlip({
 
     logger.predict(
       leg.match,
-      `${leg.market}: ${leg.selection} (${leg.competition})`,
+      `${leg.market}: ${leg.selection} (${leg.competition}) [${leg.gate_tier}]`,
       `${leg.empiricalHitRate}%`,
       `${slipId}#${leg.legNumber}`,
     );
@@ -1493,11 +1883,12 @@ export async function generateHighConfidenceSlip({
   logger.memory(
     'SLIP_ARCHIVE',
     archivedCount,
-    `${slipId} (${qualifiedCount}/${requestedSize} legs, mode=${normalizedMode}${resolvedTargetSpec ? `, market=${resolvedTargetSpec.name}` : ''}, avgHit=${averageLegHitRate}%, maxPerLeague=${maxPerLeague})`,
+    `${slipId} (${qualifiedCount}/${requestedSize} legs, status=${coverageStatus}, gate=${gateModeUsed}, window=${effectiveWindowHours}h, mode=${normalizedMode})`,
   );
 
   const payload = {
     ok: true,
+    ruleset_version: 'v1',
     brand: `${APEX90_BRAND.name} ⚡`,
     tagline: APEX90_BRAND.tagline,
     slipId,
@@ -1515,19 +1906,144 @@ export async function generateHighConfidenceSlip({
     minHitRate: effectiveMinHitRate,
     requestedSize,
     qualifiedCount,
-    evaluatedCandidates: upcomingCandidates.length,
+    coverage_status: coverageStatus,
+    shortfall_reason: shortfallReason,
+    shortfallNote: shortfallReason,
+    gate_mode: normalizedGateMode,
+    gate_mode_used: gateModeUsed,
+    allow_relaxed_fallback: effectiveAllowFallback,
+    below_threshold_count: relaxedSelectedCount,
+    window_hours: effectiveWindowHours,
+    include_all_tracked_leagues: effectiveIncludeAllLeagues,
+    diagnostics,
+    evaluatedCandidates: upcomingEligible,
     averageLegHitRate,
     combinedEmpiricalProbability,
     combinedFairOdds,
-    shortfallNote,
     archivedLegsCount: archivedCount,
     legs: selectedLegs,
+    abstained_legs: abstainedLegs,
     sources: combinedSources.slice(0, 12),
     cached: false,
   };
 
   slipCache.set(cacheKey, { createdAt: Date.now(), payload });
   return payload;
+}
+
+const DEFAULT_AUTO_WIDEN_STEPS = [24, 48, 72, 168];
+
+/**
+ * Generates an Apex 90 high-confidence bet slip and automatically widens `windowHours`
+ * (e.g., 24h -> 48h -> 72h -> 168h) whenever qualifying fixtures fall short of `size`
+ * and no explicit strict `date` is pinned.
+ *
+ * @param {{
+ *   size?: number;
+ *   date?: string;
+ *   leagues?: string[] | string;
+ *   marketMode?: string;
+ *   targetMarket?: string;
+ *   minHitRate?: number;
+ *   bypassCache?: boolean;
+ *   gateMode?: 'STRICT' | 'RELAXED' | string;
+ *   allowRelaxedFallback?: boolean;
+ *   windowHours?: number;
+ *   autoWidenWindow?: boolean;
+ *   includeAllTrackedLeagues?: boolean;
+ * }} [params]
+ */
+export async function generateHighConfidenceSlip(params = {}) {
+  const {
+    date = '',
+    windowHours = 24,
+    autoWidenWindow = true,
+  } = params;
+
+  const cleanDateProvided = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim());
+  const parsedWindowHours = Number(windowHours);
+  const initialWindowHours = Number.isFinite(parsedWindowHours)
+    ? clamp(Math.round(parsedWindowHours), 6, 168)
+    : 24;
+
+  if (cleanDateProvided || autoWidenWindow === false) {
+    const single = await generateHighConfidenceSlipForWindow({
+      ...params,
+      windowHours: initialWindowHours,
+    });
+    return {
+      ...single,
+      requested_window_hours: initialWindowHours,
+      auto_widened: false,
+      auto_widen_steps_tried: [initialWindowHours],
+      auto_widen_notice: null,
+    };
+  }
+
+  const expansionSteps = [
+    initialWindowHours,
+    ...DEFAULT_AUTO_WIDEN_STEPS.filter((h) => h > initialWindowHours),
+  ];
+
+  const stepsTried = [];
+  let best = null;
+
+  for (const stepHours of expansionSteps) {
+    stepsTried.push(stepHours);
+    const attempt = await generateHighConfidenceSlipForWindow({
+      ...params,
+      windowHours: stepHours,
+    });
+
+    if (!best) {
+      best = attempt;
+    } else {
+      const attemptQualified = Number(attempt.qualifiedCount || 0);
+      const bestQualified = Number(best.qualifiedCount || 0);
+      const attemptStrict = Number(attempt.diagnostics?.strict_selected || 0);
+      const bestStrict = Number(best.diagnostics?.strict_selected || 0);
+      const attemptEligible = Number(attempt.diagnostics?.upcoming_eligible || 0);
+      const bestEligible = Number(best.diagnostics?.upcoming_eligible || 0);
+
+      if (
+        attemptQualified > bestQualified ||
+        (attemptQualified === bestQualified && attemptStrict > bestStrict) ||
+        (attemptQualified === bestQualified &&
+          attemptStrict === bestStrict &&
+          attemptEligible >= bestEligible)
+      ) {
+        best = attempt;
+      }
+    }
+
+    if (attempt.coverage_status === 'FULL') {
+      break;
+    }
+  }
+
+  const effectiveWindow = Number(best.window_hours || initialWindowHours);
+  const autoWidened = effectiveWindow > initialWindowHours;
+  const stepsLabel = `${stepsTried.join('h → ')}h`;
+
+  let autoWidenNotice = null;
+  if (autoWidened) {
+    if (best.coverage_status === 'FULL') {
+      autoWidenNotice = `Lookahead window automatically widened from ${initialWindowHours}h to ${effectiveWindow}h (tried ${stepsLabel}) because fewer than ${best.requestedSize} qualifying fixtures were available in ${initialWindowHours}h — all ${best.requestedSize} legs filled.`;
+    } else if (best.coverage_status === 'PARTIAL') {
+      autoWidenNotice = `Lookahead window automatically widened from ${initialWindowHours}h to ${effectiveWindow}h (tried ${stepsLabel}) because fewer than ${best.requestedSize} qualifying fixtures were found in ${initialWindowHours}h — showing ${best.qualifiedCount}/${best.requestedSize} best verified legs.`;
+    } else {
+      autoWidenNotice = `Lookahead window automatically widened from ${initialWindowHours}h to ${effectiveWindow}h (tried ${stepsLabel}), but no fixtures passed certainty and data gates yet.`;
+    }
+  }
+
+  return {
+    ...best,
+    requested_window_hours: initialWindowHours,
+    window_hours: effectiveWindow,
+    auto_widened: autoWidened,
+    auto_widen_steps_tried: stepsTried,
+    auto_widen_notice: autoWidenNotice,
+  };
 }
 
 /**
@@ -1560,6 +2076,7 @@ export function formatSlipAsMarkdown(slip, language = 'en-ZM') {
       header,
       metaLine,
       langIntro,
+      slip.auto_widen_notice ? `> **Window Auto-Widened:** ${slip.auto_widen_notice}` : '',
       '',
       `> ${slip.shortfallNote || 'No upcoming fixtures passed the strict certainty & empirical hit-rate gates right now.'}`,
     ]
@@ -1598,6 +2115,7 @@ export function formatSlipAsMarkdown(slip, language = 'en-ZM') {
     header,
     metaLine,
     langIntro,
+    slip.auto_widen_notice ? `\n> **Window Auto-Widened:** ${slip.auto_widen_notice}` : '',
     slip.shortfallNote ? `\n> **Honest Gate Notice:** ${slip.shortfallNote}` : '',
     '',
     table,
@@ -1605,6 +2123,60 @@ export function formatSlipAsMarkdown(slip, language = 'en-ZM') {
     '**Copy-Ready Bet Slip:**',
     copySummary,
     sourceRefs,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Formats an Apex 90 bet slip for WhatsApp sharing (supports standard Goals/DC
+ * slips and `TEAMS_PROPS` mode cleanly with explicit PASS/LOCKED notices).
+ */
+export function formatSlipAsWhatsApp(slip, language = 'en-ZM') {
+  if (!slip || !Array.isArray(slip.legs)) {
+    return 'APEX 90 — Unable to assemble slip right now.';
+  }
+  const windowLabel = `${slip.targetDate || formatZambiaDate()} (CAT)`;
+  const modeLabel = String(slip.marketMode || 'safest_overall').toUpperCase() === 'TEAMS_PROPS'
+    ? 'TEAMS_PROPS (27-Market Filter)'
+    : String(slip.marketMode || 'safest_overall').toUpperCase();
+
+  const headerLines = [
+    `*APEX 90* — ${slip.requestedSize}-Game Verified Slip`,
+    `ID: \`${slip.slipId}\` | ${windowLabel}`,
+    `Mode: *${modeLabel}*`,
+    `Qualified: ${slip.qualifiedCount}/${slip.requestedSize} | Avg Hit: ${slip.averageLegHitRate}%`,
+  ];
+
+  if (language === 'ny') {
+    headerLines.push('_Ma game oyenera okha okha — Zero Guesses._');
+  } else if (language === 'bem') {
+    headerLines.push('_Ama game ayali bwino fye — Zero Guesses._');
+  }
+
+  if (slip.legs.length === 0) {
+    return [
+      ...headerLines,
+      '',
+      `PASS / LOCKED: ${slip.shortfallNote || 'No fixtures passed both verified API odds and historical baseline gates.'}`,
+    ].join('\n');
+  }
+
+  const legLines = slip.legs.map((leg) => {
+    const ko = leg.kickoffCat || formatZambiaDateTimeCAT(leg.kickoffUtc);
+    const oddsTag = leg.odds ? ` @ ${leg.odds}` : '';
+    const provTag = leg.provider_source ? ` [${leg.provider_source}]` : '';
+    return `${leg.legNumber}. *${leg.match}* (${ko})\n   ${leg.market}: *${leg.selection}*${oddsTag} (${leg.empiricalHitRate}%)${provTag}`;
+  });
+
+  return [
+    ...headerLines,
+    '---',
+    ...legLines,
+    '---',
+    `Combined Prob: ${slip.combinedEmpiricalProbability}% | Fair Odds: ${slip.combinedFairOdds}`,
+    slip.auto_widen_notice ? `Window Notice: ${slip.auto_widen_notice}` : '',
+    slip.shortfallNote ? `Note: ${slip.shortfallNote}` : '',
   ]
     .filter(Boolean)
     .join('\n');

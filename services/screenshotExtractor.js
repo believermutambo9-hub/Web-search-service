@@ -39,11 +39,24 @@ export const ALLOWED_SCREENSHOT_MIME_TYPES = Object.freeze([
   'image/heic',
 ]);
 
-const PRIMARY_VISION_MODEL =
-  (typeof process !== 'undefined' && process.env?.SCREENSHOT_VISION_MODEL?.trim()) ||
-  'gemini-4-hydrogen';
-const FALLBACK_VISION_MODEL = 'gemini-3.5-flash-lite';
-const DEFAULT_VISION_TIMEOUT_MS = 28000;
+const DEPRECATED_VISION_MODEL_RE = /^(?:models\/)?(?:gemini-1\.5|gemini-2\.0|gemini-2\.5|gemini-pro$|gemini-4-argon)/i;
+const RAW_ENV_VISION_MODEL =
+  (typeof process !== 'undefined' && process.env?.SCREENSHOT_VISION_MODEL?.trim()) || '';
+const SAFE_ENV_VISION_MODEL =
+  RAW_ENV_VISION_MODEL && !DEPRECATED_VISION_MODEL_RE.test(RAW_ENV_VISION_MODEL)
+    ? RAW_ENV_VISION_MODEL.replace(/^models\//i, '')
+    : '';
+if (RAW_ENV_VISION_MODEL && !SAFE_ENV_VISION_MODEL) {
+  logger.info(
+    `Ignoring deprecated SCREENSHOT_VISION_MODEL="${RAW_ENV_VISION_MODEL}"; using gemini-3.5-flash-lite`,
+  );
+}
+const PRIMARY_VISION_MODEL = SAFE_ENV_VISION_MODEL || 'gemini-3.5-flash-lite';
+const FALLBACK_VISION_MODEL =
+  PRIMARY_VISION_MODEL === 'gemini-3.5-flash-lite'
+    ? 'gemini-helium'
+    : 'gemini-3.5-flash-lite';
+const DEFAULT_VISION_TIMEOUT_MS = 20000;
 
 let cachedVisionAiClient = null;
 
@@ -321,10 +334,22 @@ function normalizeOcrConfidenceUnit(rawVal, fallbackPct = 82) {
   return Number(Math.max(0, Math.min(1, n)).toFixed(2));
 }
 
+function cleanOcrTeamNoise(raw = '') {
+  return String(raw || '')
+    .trim()
+    .replace(/\s*@\s*\d+(?:\.\d+)?\s*$/i, '')
+    .replace(/\s*\(\s*(?:live|ht|ft|\d{1,3}'?\+?\d*)\s*\)\s*$/i, '')
+    .replace(/\s+(?:live|ht|ft|\d{1,3}'(?:\+\d+)?)$/i, '')
+    .replace(/\s+\d+\s*[-:]\s*\d+\s*$/, '')
+    .replace(/\.{2,}$/, '')
+    .replace(/…$/, '')
+    .trim();
+}
+
 function isAmbiguousTeamPlaceholder(name = '') {
   const trimmed = String(name || '').trim();
   if (!trimmed || trimmed.length < 2) return true;
-  if (/[?]{1,}|…|\.{3}$|^unknown$|^unclear$|^blurry$|^tbd$|^n\/?a$/i.test(trimmed)) {
+  if (/[?]{1,}|^unknown$|^unclear$|^blurry$|^tbd$|^n\/?a$|^team\s*[ab12]$/i.test(trimmed)) {
     return true;
   }
   return false;
@@ -342,8 +367,8 @@ function sanitizeExtractedFixtures(rawFixtures = [], globalConfidencePct = 82) {
     if (!item || typeof item !== 'object') continue;
     const rawHomeTeam = String(item.rawHomeTeam || item.homeTeam || '').trim();
     const rawAwayTeam = String(item.rawAwayTeam || item.awayTeam || '').trim();
-    const modelHome = String(item.homeTeam || rawHomeTeam).trim();
-    const modelAway = String(item.awayTeam || rawAwayTeam).trim();
+    const modelHome = cleanOcrTeamNoise(item.homeTeam || rawHomeTeam);
+    const modelAway = cleanOcrTeamNoise(item.awayTeam || rawAwayTeam);
 
     const rawOcrWarning = typeof item.ocrWarning === 'string' && item.ocrWarning.trim()
       ? item.ocrWarning.trim().slice(0, 200)
@@ -582,17 +607,52 @@ const SCREENSHOT_EXTRACTION_SCHEMA = {
 
 const SYSTEM_INSTRUCTION = [
   'You are the Vision OCR & Multi-Fixture Structured Extractor for Apex 90.',
-  'Your ONLY job is to read football fixtures and visible context directly from one or multiple provided screenshots (e.g. cropped top and bottom sections of a multi-leg bet slip or fixture list).',
+  'Your ONLY job is to read football fixtures and visible context directly from one or multiple provided screenshots (e.g. cropped top and bottom sections of a multi-leg bet slip, dark-mode sportsbook app, Flashscore/SofaScore card, or fixture list).',
   'STRICT RULES:',
-  '1. NEVER predict outcomes, never suggest picks, never invent probabilities, and NEVER guess blurred, cut-off, or unseen team names or scores.',
+  '1. NEVER predict outcomes, never suggest picks, never invent probabilities, and NEVER guess completely unreadable team names.',
   '2. Classify screenshotType accurately as "single_match", "fixture_list", "bet_slip", or "unreadable".',
-  '3. Extract EVERY clearly legible football match strictly in visual order with 1-based index into fixtures: { index, rawHomeTeam, rawAwayTeam, homeTeam, awayTeam, competition, kickoffCat, oddsOrMarketHint, visibleMarketsOrOdds, extractedStats, ocrConfidence, needsReview, ocrWarning }.',
-  '4. Always keep rawHomeTeam/rawAwayTeam verbatim as printed on screen, and expand unambiguous bookmaker abbreviations into canonical club names in homeTeam/awayTeam (e.g. "Man Utd" -> "Manchester United", "Spurs" -> "Tottenham Hotspur", "Wolves" -> "Wolverhampton Wanderers", "PSG" -> "Paris Saint-Germain", "Atletico" -> "Atletico Madrid", "Nottm Forest" -> "Nottingham Forest", "Inter" -> "Inter Milan", "Sheff Utd" -> "Sheffield United").',
-  '5. When multiple cropped images are provided, combine and deduplicate identical fixtures across images without dropping distinct matches.',
-  '6. Set ocrConfidence (0.0 to 1.0) per row. If any row is partially clipped, low-res, glary, or ambiguous, set needsReview: true and provide a concise ocrWarning instead of guessing text.',
-  '7. Convert UTC, GMT, BST, CET, or offset kickoff times accurately to Africa/Lusaka (CAT = UTC+2) in kickoffCat. If date is missing or says "Today"/"Tonight", resolve to the provided CAT reference date.',
-  '8. If the entire upload is blurry, cut off, or has no legible football match, set screenshotType: "unreadable", fixtures: [], totalDetected: 0, low confidence (< 40), and explain what is unreadable in unreadableReason.',
-  '9. Output strict JSON matching the requested schema only.',
+  '3. Recognize EVERY layout style: horizontal "Home vs Away", "Home v Away", "Home - Away", "Home / Away", vertical 2-line stacks (home on line 1, away on line 2), scoreboard headers with crests, and bet slip rows showing a pick like "Arsenal to win" paired with the opponent.',
+  '4. Extract EVERY clearly legible football match strictly in visual order with 1-based index into fixtures: { index, rawHomeTeam, rawAwayTeam, homeTeam, awayTeam, competition, kickoffCat, oddsOrMarketHint, visibleMarketsOrOdds, extractedStats, ocrConfidence, needsReview, ocrWarning }.',
+  '5. Always keep rawHomeTeam/rawAwayTeam verbatim as printed on screen, and expand unambiguous bookmaker abbreviations or 3-letter codes into canonical club names in homeTeam/awayTeam (e.g. "Man Utd"/"MUN" -> "Manchester United", "Spurs"/"TOT" -> "Tottenham Hotspur", "Wolves"/"WOL" -> "Wolverhampton Wanderers", "PSG" -> "Paris Saint-Germain", "Atletico"/"ATM" -> "Atletico Madrid", "Nottm Forest"/"NFO" -> "Nottingham Forest", "Inter"/"INT" -> "Inter Milan", "Sheff Utd" -> "Sheffield United", "ARS" -> "Arsenal", "CHE" -> "Chelsea", "LIV" -> "Liverpool", "RMA" -> "Real Madrid", "BAR" -> "Barcelona", "BVB" -> "Borussia Dortmund", "BAY" -> "Bayern Munich").',
+  '6. If competition or kickoff time is NOT shown on the screenshot, still extract the fixture! Set competition to "" and kickoffCat to the provided CAT reference date.',
+  '7. When multiple cropped images are provided, combine and deduplicate identical fixtures across images without dropping distinct matches.',
+  '8. Set ocrConfidence (0.0 to 1.0) per row. If any row is partially clipped, low-res, glary, or ambiguous, set needsReview: true and provide a concise ocrWarning instead of dropping a readable match.',
+  '9. Convert UTC, GMT, BST, CET, or offset kickoff times accurately to Africa/Lusaka (CAT = UTC+2) in kickoffCat.',
+  '10. ONLY mark screenshotType: "unreadable" with fixtures: [] if there is genuinely NO legible football team pairing anywhere in the image.',
+  '11. Output strict JSON matching the requested schema only.',
+].join('\n');
+
+const RECOVERY_EXTRACTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    screenshotType: {
+      type: 'string',
+      enum: ['single_match', 'fixture_list', 'bet_slip', 'unreadable'],
+    },
+    fixtures: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          homeTeam: { type: 'string' },
+          awayTeam: { type: 'string' },
+          competition: { type: 'string' },
+          kickoffCat: { type: 'string' },
+        },
+        required: ['homeTeam', 'awayTeam'],
+      },
+    },
+    confidence: { type: 'number' },
+    unreadableReason: { type: 'string' },
+  },
+  required: ['screenshotType', 'fixtures', 'confidence', 'unreadableReason'],
+};
+
+const RECOVERY_SYSTEM_INSTRUCTION = [
+  'You are a high-precision second-pass sportsbook OCR recovery reader.',
+  'Look closely at dark-mode cards, small fonts, white-on-green or white-on-black text, cropped headers, and vertical 2-row match blocks (Home team above Away team).',
+  'Return every visible football fixture pairing (even if league name or kickoff time is missing or hidden) with full canonical club names when unambiguous.',
+  'NEVER invent teams that are not visible. Return strict JSON only.',
 ].join('\n');
 
 /**
@@ -668,70 +728,140 @@ export async function extractFixturesFromScreenshot({
     data: item.base64Data,
   }));
 
-  const invokeVisionInteraction = async (modelName, perCallTimeoutMs) => {
+  const extractInteractionText = (interaction) => {
+    if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+      return interaction.output_text.trim();
+    }
+    if (Array.isArray(interaction?.outputs)) {
+      const joined = interaction.outputs
+        .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+        .join('')
+        .trim();
+      if (joined) return joined;
+    }
+    if (Array.isArray(interaction?.candidates?.[0]?.content?.parts)) {
+      const joined = interaction.candidates[0].content.parts
+        .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+        .join('')
+        .trim();
+      if (joined) return joined;
+    }
+    return '';
+  };
+
+  const parseVisionJson = (rawText) => {
+    const cleaned = String(rawText || '')
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+    if (!cleaned) {
+      throw new Error('Vision model returned empty output.');
+    }
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        throw new Error('Vision extractor did not return valid JSON.');
+      }
+      try {
+        return JSON.parse(jsonMatch[0]);
+      } catch {
+        return JSON.parse(jsonMatch[0].replace(/,\s*([}\]])/g, '$1'));
+      }
+    }
+  };
+
+  const invokeVisionInteraction = async (
+    modelName,
+    perCallTimeoutMs,
+    {
+      sysInstruction = SYSTEM_INSTRUCTION,
+      promptText = extractionPrompt,
+      schema = SCREENSHOT_EXTRACTION_SCHEMA,
+    } = {},
+  ) => {
     const timeoutToken = Symbol('vision_timeout');
     const generationConfig =
-      modelName === PRIMARY_VISION_MODEL ? { thinking_level: 'low' } : undefined;
+      modelName === 'gemini-helium' || modelName === 'gemini-4-hydrogen'
+        ? { thinking_level: 'low' }
+        : undefined;
 
     const callPromise = client.interactions.create({
       model: modelName,
-      system_instruction: SYSTEM_INSTRUCTION,
+      system_instruction: sysInstruction,
       input: [
         ...imageParts,
         {
           type: 'text',
-          text: extractionPrompt,
+          text: promptText,
         },
       ],
       ...(generationConfig ? { generation_config: generationConfig } : {}),
       response_format: {
         type: 'text',
         mime_type: 'application/json',
-        schema: SCREENSHOT_EXTRACTION_SCHEMA,
+        schema,
       },
       store: false,
     });
 
-    const interaction = await Promise.race([
-      callPromise,
-      new Promise((resolve) => setTimeout(() => resolve(timeoutToken), perCallTimeoutMs)),
-    ]);
+    let timerId = null;
+    try {
+      const interaction = await Promise.race([
+        callPromise,
+        new Promise((resolve) => {
+          timerId = setTimeout(() => resolve(timeoutToken), perCallTimeoutMs);
+        }),
+      ]);
 
-    if (interaction === timeoutToken) {
-      const timeoutErr = new Error(`${modelName} vision extraction timed out after ${perCallTimeoutMs}ms`);
-      timeoutErr.isTimeout = true;
-      throw timeoutErr;
+      if (interaction === timeoutToken) {
+        const timeoutErr = new Error(`${modelName} vision extraction timed out after ${perCallTimeoutMs}ms`);
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+
+      return interaction;
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
     }
-
-    return interaction;
   };
 
   let activeModel = PRIMARY_VISION_MODEL;
+  let primaryErrorSummary = null;
   try {
-    let interaction;
+    let parsed;
     const primaryCoolingDown = isProviderCoolingDown(PRIMARY_VISION_MODEL);
     const fallbackCoolingDown = isProviderCoolingDown(FALLBACK_VISION_MODEL);
 
     if (primaryCoolingDown && !fallbackCoolingDown && PRIMARY_VISION_MODEL !== FALLBACK_VISION_MODEL) {
+      primaryErrorSummary = `${PRIMARY_VISION_MODEL} skipped (cooldown active)`;
       activeModel = FALLBACK_VISION_MODEL;
-      await paceProviderCall(`ai:${activeModel}`, 200);
-      interaction = await invokeVisionInteraction(activeModel, Math.max(10000, timeoutMs));
+      await paceProviderCall(`ai:${activeModel}`, 150);
+      const interaction = await invokeVisionInteraction(activeModel, Math.max(9000, timeoutMs));
+      parsed = parseVisionJson(extractInteractionText(interaction));
     } else {
       try {
-        const primaryBudget = Math.min(timeoutMs, Math.max(12000, Math.round(timeoutMs * 0.65)));
-        await paceProviderCall(`ai:${PRIMARY_VISION_MODEL}`, 200);
-        interaction = await invokeVisionInteraction(PRIMARY_VISION_MODEL, primaryBudget);
+        const primaryBudget = Math.min(timeoutMs, Math.max(7500, Math.min(10000, Math.round(timeoutMs * 0.5))));
+        await paceProviderCall(`ai:${PRIMARY_VISION_MODEL}`, 150);
+        const interaction = await invokeVisionInteraction(PRIMARY_VISION_MODEL, primaryBudget);
+        parsed = parseVisionJson(extractInteractionText(interaction));
       } catch (primaryErr) {
         const status =
           primaryErr && typeof primaryErr === 'object'
             ? primaryErr.status ?? primaryErr.httpStatus ?? null
             : null;
         const msg = String(primaryErr?.message || '');
+        primaryErrorSummary = `${PRIMARY_VISION_MODEL}: ${msg.slice(0, 180)}`;
         const isQuotaOrBlock =
+          status === 404 ||
           status === 429 ||
           status === 403 ||
           status === 432 ||
-          /resource_exhausted|quota|rate limit/i.test(msg);
+          /resource_exhausted|quota|rate limit|not found|deprecated/i.test(msg);
         if (isQuotaOrBlock) {
           recordProviderCooldown(PRIMARY_VISION_MODEL, { httpStatus: status, reason: msg });
         }
@@ -739,49 +869,98 @@ export async function extractFixturesFromScreenshot({
         const shouldFallback =
           PRIMARY_VISION_MODEL !== FALLBACK_VISION_MODEL &&
           (Boolean(primaryErr?.isTimeout) ||
+            status === 400 ||
             status === 429 ||
             status === 404 ||
+            status === 500 ||
             status === 503 ||
             status === 504 ||
-            /resource_exhausted|timeout|unavailable|high demand|overloaded|rate limit|not found/i.test(msg));
+            /resource_exhausted|timeout|unavailable|high demand|overloaded|rate limit|not found|empty output|valid json/i.test(msg));
         if (!shouldFallback) {
           throw primaryErr;
         }
 
+        logger.vision(
+          'MODEL_FALLBACK',
+          `${PRIMARY_VISION_MODEL} -> ${FALLBACK_VISION_MODEL}`,
+          { reason: msg.slice(0, 120), status },
+        );
         activeModel = FALLBACK_VISION_MODEL;
         const remainingBudget = Math.max(9000, timeoutMs - (Date.now() - startedAt));
-        await paceProviderCall(`ai:${activeModel}`, 200);
-        interaction = await invokeVisionInteraction(activeModel, remainingBudget);
+        await paceProviderCall(`ai:${activeModel}`, 150);
+        try {
+          const interaction = await invokeVisionInteraction(activeModel, remainingBudget);
+          parsed = parseVisionJson(extractInteractionText(interaction));
+        } catch (fallbackErr) {
+          // Final minimal-schema recovery pass on fast primary model before giving up
+          logger.vision('RECOVERY_FALLBACK', `${activeModel} -> ${PRIMARY_VISION_MODEL} (minimal schema)`, {
+            reason: String(fallbackErr?.message || '').slice(0, 120),
+          });
+          activeModel = PRIMARY_VISION_MODEL;
+          const recoveryInteraction = await invokeVisionInteraction(
+            PRIMARY_VISION_MODEL,
+            Math.max(6000, Math.min(9000, timeoutMs)),
+            {
+              sysInstruction: RECOVERY_SYSTEM_INSTRUCTION,
+              promptText: `Reference CAT date: ${todayCat}. List every legible football match (Home vs Away) in this screenshot.`,
+              schema: RECOVERY_EXTRACTION_SCHEMA,
+            },
+          );
+          parsed = parseVisionJson(extractInteractionText(recoveryInteraction));
+        }
       }
     }
 
     clearProviderCooldown(activeModel);
 
-    const rawText = (interaction?.output_text ?? '').trim();
-    if (!rawText) {
-      throw new Error('Vision model returned empty output.');
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        throw new Error('Vision extractor did not return valid JSON.');
-      }
-      parsed = JSON.parse(jsonMatch[0]);
-    }
-
-    const rawConf = Number(parsed.confidence);
-    const provisionalConf = Number.isFinite(rawConf)
+    let rawConf = Number(parsed.confidence);
+    let provisionalConf = Number.isFinite(rawConf)
       ? Math.max(0, Math.min(100, Math.round(rawConf)))
       : 82;
 
-    const { fixtures, skippedAmbiguousWarnings } = sanitizeExtractedFixtures(
+    let { fixtures, skippedAmbiguousWarnings } = sanitizeExtractedFixtures(
       parsed.fixtures,
       provisionalConf,
     );
+
+    // Second-pass recovery OCR if Pass 1 returned 0 fixtures on a potentially cropped/dark-mode match card
+    // Skip only when Pass 1 explicitly reported a solid blank/non-football image with 0 confidence.
+    const explicitBlankImage =
+      fixtures.length === 0 &&
+      provisionalConf === 0 &&
+      /solid\s+(?:color|red|pink|white|black|blue|green)|blank\s+(?:image|screen|square)|no\s+text/i.test(
+        String(parsed.unreadableReason || ''),
+      );
+    if (fixtures.length === 0 && !explicitBlankImage && PRIMARY_VISION_MODEL !== FALLBACK_VISION_MODEL) {
+      const recoveryModel = activeModel === PRIMARY_VISION_MODEL ? FALLBACK_VISION_MODEL : PRIMARY_VISION_MODEL;
+      const recoveryBudget = Math.max(5500, Math.min(9000, timeoutMs - (Date.now() - startedAt) + 2500));
+      try {
+        logger.vision('RECOVERY_PASS', `0 fixtures on Pass 1 — retrying with ${recoveryModel} minimal OCR`);
+        await paceProviderCall(`ai:${recoveryModel}`, 150);
+        const recInteraction = await invokeVisionInteraction(recoveryModel, recoveryBudget, {
+          sysInstruction: RECOVERY_SYSTEM_INSTRUCTION,
+          promptText: `Reference CAT date: ${todayCat}. Carefully scan the screenshot for ANY football fixture pairing (even a single game with missing league/date or dark-mode text). Return homeTeam, awayTeam, competition, kickoffCat.`,
+          schema: RECOVERY_EXTRACTION_SCHEMA,
+        });
+        const recParsed = parseVisionJson(extractInteractionText(recInteraction));
+        const recConfRaw = Number(recParsed.confidence);
+        const recConf = Number.isFinite(recConfRaw)
+          ? Math.max(0, Math.min(100, Math.round(recConfRaw)))
+          : 72;
+        const recSanitized = sanitizeExtractedFixtures(recParsed.fixtures, recConf);
+        if (recSanitized.fixtures.length > 0) {
+          parsed = recParsed;
+          rawConf = recConfRaw;
+          provisionalConf = recConf;
+          fixtures = recSanitized.fixtures;
+          skippedAmbiguousWarnings = recSanitized.skippedAmbiguousWarnings;
+          activeModel = recoveryModel;
+          logger.vision('RECOVERY_OK', `Recovered ${fixtures.length} fixture(s) via ${recoveryModel}`);
+        }
+      } catch (recErr) {
+        logger.warn('Second-pass OCR recovery skipped', recErr instanceof Error ? recErr.message : String(recErr));
+      }
+    }
     const screenshotType = normalizeScreenshotType(parsed.screenshotType, fixtures);
     const totalDetected = fixtures.length;
     const confidence =
@@ -834,14 +1013,18 @@ export async function extractFixturesFromScreenshot({
   } catch (err) {
     const errStatus =
       err && typeof err === 'object' ? err.status ?? err.httpStatus ?? null : null;
-    const errMsg = err instanceof Error ? err.message : 'Screenshot extraction failed.';
+    const rawErrMsg = err instanceof Error ? err.message : 'Screenshot extraction failed.';
+    const errMsg =
+      primaryErrorSummary && activeModel !== PRIMARY_VISION_MODEL
+        ? `${rawErrMsg} (primary failed: ${primaryErrorSummary})`
+        : rawErrMsg;
     if (
       errStatus === 429 ||
       errStatus === 403 ||
       errStatus === 432 ||
-      /resource_exhausted|quota|rate limit/i.test(errMsg)
+      /resource_exhausted|quota|rate limit/i.test(rawErrMsg)
     ) {
-      recordProviderCooldown(activeModel, { httpStatus: errStatus, reason: errMsg });
+      recordProviderCooldown(activeModel, { httpStatus: errStatus, reason: rawErrMsg });
     }
     logger.error('Screenshot extraction failed', `${activeModel}: ${errMsg}`);
     return {

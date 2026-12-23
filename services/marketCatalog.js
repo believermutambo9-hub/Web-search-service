@@ -583,8 +583,136 @@ export const ALL_MARKETS = Object.entries(RAW_CATEGORY_DEFINITIONS).flatMap(
   },
 );
 
+export const TEAMS_PROPS_MARKET_GROUP = 'TEAMS_PROPS';
+
+const RAW_TEAMS_PROPS_DEFINITIONS = [
+  // Full-time Over/Under markets (1–15)
+  ['home_shots_ou', 'Home Team Shots Over/Under', 'HOME', 'shots', 'OVER_UNDER', [6.5, 8.5, 9.5, 10.5, 11.5, 12.5], 'shots_total', 'shots_total_feed', 'FT', 'shots_tackles_fouls'],
+  ['away_shots_ou', 'Away Team Shots Over/Under', 'AWAY', 'shots', 'OVER_UNDER', [17.5, 18.5, 19.5, 20.5, 21.5, 22.5], 'shots_total', 'shots_total_feed', 'FT', 'shots_tackles_fouls'],
+  ['home_shots_on_target_ou', 'Home Team Shots on Target Over/Under', 'HOME', 'shots_on_target', 'OVER_UNDER', [0.5, 1.5, 2.5, 3.5, 4.5, 5.5], 'shots_on_target', 'sot_samples', 'FT', 'shots_tackles_fouls'],
+  ['away_shots_on_target_ou', 'Away Team Shots on Target Over/Under', 'AWAY', 'shots_on_target', 'OVER_UNDER', [5.5, 6.5, 7.5, 8.5, 9.5, 10.5], 'shots_on_target', 'sot_samples', 'FT', 'shots_tackles_fouls'],
+  ['home_posts_crossbars_ou', 'Home Team Posts and Crossbars Over/Under', 'HOME', 'posts_crossbars', 'OVER_UNDER', [0.5], 'woodwork', 'woodwork_feed', 'FT', 'corners_set_pieces'],
+  ['away_posts_crossbars_ou', 'Away Team Posts and Crossbars Over/Under', 'AWAY', 'posts_crossbars', 'OVER_UNDER', [0.5], 'woodwork', 'woodwork_feed', 'FT', 'corners_set_pieces'],
+  ['home_offsides_ou', 'Home Team Offsides Over/Under', 'HOME', 'offsides', 'OVER_UNDER', [0.5, 1.5, 2.5], 'offsides', 'offsides_feed', 'FT', 'corners_set_pieces'],
+  ['away_offsides_ou', 'Away Team Offsides Over/Under', 'AWAY', 'offsides', 'OVER_UNDER', [0.5, 1.5, 2.5], 'offsides', 'offsides_feed', 'FT', 'corners_set_pieces'],
+  ['home_fouls_ou', 'Home Team Fouls Over/Under', 'HOME', 'fouls', 'OVER_UNDER', [10.5, 11.5, 12.5, 13.5, 14.5, 15.5], 'fouls', 'fouls_feed', 'FT', 'shots_tackles_fouls'],
+  ['away_fouls_ou', 'Away Team Fouls Over/Under', 'AWAY', 'fouls', 'OVER_UNDER', [7.5, 8.5, 9.5, 10.5, 11.5, 12.5], 'fouls', 'fouls_feed', 'FT', 'shots_tackles_fouls'],
+  ['home_tackles_ou', 'Home Team Tackles Over/Under', 'HOME', 'tackles', 'OVER_UNDER', [18.5], 'tackles', 'tackles_feed', 'FT', 'shots_tackles_fouls'],
+  ['away_tackles_ou', 'Away Team Tackles Over/Under', 'AWAY', 'tackles', 'OVER_UNDER', [8.5, 9.5, 10.5], 'tackles', 'tackles_feed', 'FT', 'shots_tackles_fouls'],
+  ['away_goal_kicks_ou', 'Away Team Goal Kicks Over/Under', 'AWAY', 'goal_kicks', 'OVER_UNDER', [5.5, 6.5, 7.5], 'goal_kicks', 'goal_kicks_feed', 'FT', 'corners_set_pieces'],
+  ['home_throw_ins_ou', 'Home Team Throw-Ins Over/Under', 'HOME', 'throw_ins', 'OVER_UNDER', [13.5, 15.5], 'throw_ins', 'throw_ins_feed', 'FT', 'corners_set_pieces'],
+  ['away_throw_ins_ou', 'Away Team Throw-Ins Over/Under', 'AWAY', 'throw_ins', 'OVER_UNDER', [14.5, 15.5, 16.5], 'throw_ins', 'throw_ins_feed', 'FT', 'corners_set_pieces'],
+  // 1st-half Over/Under markets (16–26)
+  ['h1_home_shots_ou', '1st Half Home Team Shots Over/Under', '1ST_HALF_HOME', 'shots', 'OVER_UNDER', [4.5], 'shots_total', 'shots_total_feed', '1H', 'shots_tackles_fouls'],
+  ['h1_away_shots_ou', '1st Half Away Team Shots Over/Under', '1ST_HALF_AWAY', 'shots', 'OVER_UNDER', [9.5], 'shots_total', 'shots_total_feed', '1H', 'shots_tackles_fouls'],
+  ['h1_home_shots_on_target_ou', '1st Half Home Team Shots on Target Over/Under', '1ST_HALF_HOME', 'shots_on_target', 'OVER_UNDER', [1.5, 2.5], 'shots_on_target', 'sot_samples', '1H', 'shots_tackles_fouls'],
+  ['h1_away_shots_on_target_ou', '1st Half Away Team Shots on Target Over/Under', '1ST_HALF_AWAY', 'shots_on_target', 'OVER_UNDER', [3.5, 4.5], 'shots_on_target', 'sot_samples', '1H', 'shots_tackles_fouls'],
+  ['h1_home_offsides_ou', '1st Half Home Team Offsides Over/Under', '1ST_HALF_HOME', 'offsides', 'OVER_UNDER', [0.5, 1.5], 'offsides', 'offsides_feed', '1H', 'corners_set_pieces'],
+  ['h1_away_offsides_ou', '1st Half Away Team Offsides Over/Under', '1ST_HALF_AWAY', 'offsides', 'OVER_UNDER', [0.5, 1.5, 2.5], 'offsides', 'offsides_feed', '1H', 'corners_set_pieces'],
+  ['h1_home_fouls_ou', '1st Half Home Team Fouls Over/Under', '1ST_HALF_HOME', 'fouls', 'OVER_UNDER', [5.5, 6.5, 7.5], 'fouls', 'fouls_feed', '1H', 'shots_tackles_fouls'],
+  ['h1_away_fouls_ou', '1st Half Away Team Fouls Over/Under', '1ST_HALF_AWAY', 'fouls', 'OVER_UNDER', [4.5, 5.5], 'fouls', 'fouls_feed', '1H', 'shots_tackles_fouls'],
+  ['h1_home_goal_kicks_ou', '1st Half Home Team Goal Kicks Over/Under', '1ST_HALF_HOME', 'goal_kicks', 'OVER_UNDER', [4.5], 'goal_kicks', 'goal_kicks_feed', '1H', 'corners_set_pieces'],
+  ['h1_home_throw_ins_ou', '1st Half Home Team Throw-Ins Over/Under', '1ST_HALF_HOME', 'throw_ins', 'OVER_UNDER', [6.5, 7.5], 'throw_ins', 'throw_ins_feed', '1H', 'corners_set_pieces'],
+  ['h1_away_throw_ins_ou', '1st Half Away Team Throw-Ins Over/Under', '1ST_HALF_AWAY', 'throw_ins', 'OVER_UNDER', [7.5, 8.5], 'throw_ins', 'throw_ins_feed', '1H', 'corners_set_pieces'],
+  // Team assist market (27 — lines/odds nullable until feed provides full payload)
+  ['team_assists', 'Team Assists', null, 'assists', 'ASSIST_COUNT', [], 'player_props', 'player_props_feed', 'FT', 'player_props'],
+];
+
 const MARKET_BY_ID = new Map(ALL_MARKETS.map((m) => [m.id, m]));
 const MARKET_BY_LOWER_NAME = new Map(ALL_MARKETS.map((m) => [m.name.toLowerCase(), m]));
+
+export const TEAMS_PROPS_MARKETS = Object.freeze(
+  RAW_TEAMS_PROPS_DEFINITIONS.map(
+    ([market_key, name, side, metric, line_type, lines, statDomain, requiredFeed, halfScope, categoryId], idx) => {
+      const category = CATEGORY_MAP.get(categoryId);
+      const isAssist = line_type === 'ASSIST_COUNT';
+      const catalogMatch = MARKET_BY_LOWER_NAME.get(name.toLowerCase()) || null;
+      return Object.freeze({
+        order: idx + 1,
+        id: market_key,
+        market_key,
+        name,
+        market_group: TEAMS_PROPS_MARKET_GROUP,
+        side,
+        side_scope: side || 'TEAM',
+        metric,
+        line_type,
+        half_scope: halfScope,
+        lines: Object.freeze([...lines]),
+        nullableLines: isAssist,
+        nullableOdds: true,
+        is_locked_by_default: true,
+        unsupported_until_feed: isAssist || halfScope === '1H' || ['posts_crossbars', 'tackles', 'goal_kicks', 'throw_ins', 'assists'].includes(metric),
+        categoryId,
+        categoryName: category?.name || categoryId,
+        categoryShortName: category?.shortName || categoryId,
+        engineSupport: catalogMatch?.engineSupport || 'requires_granular_feed',
+        requiredData: Object.freeze([requiredFeed]),
+        statDomain,
+        requiredStat: requiredFeed,
+        requiredStatLabel: STAT_DOMAIN_META[statDomain]?.label || metric,
+        minSampleRequired: halfScope === '1H' || isAssist ? 1 : 6,
+        catalogMarketId: catalogMatch?.id || null,
+        description: isAssist
+          ? 'Team assists count market (lines and odds remain nullable/LOCKED until feed provides full payload).'
+          : `${halfScope === '1H' ? '1st Half ' : 'Full-Time '}${side === 'AWAY' || side === '1ST_HALF_AWAY' ? 'Away' : 'Home'} ${metric.replace(/_/g, ' ')} Over/Under (${lines.join(', ')}).`,
+        keywords: Object.freeze(
+          buildKeywordsForMarket(`${name} ${market_key.replace(/_/g, ' ')} ${TEAMS_PROPS_MARKET_GROUP}`, category || { id: categoryId }),
+        ),
+      });
+    },
+  ),
+);
+
+export const TEAMS_PROPS_BY_KEY = new Map(TEAMS_PROPS_MARKETS.map((m) => [m.market_key, m]));
+export const TEAMS_PROPS_MARKET_KEYS = Object.freeze(TEAMS_PROPS_MARKETS.map((m) => m.market_key));
+
+export function isTeamPropMarketKey(input) {
+  return TEAMS_PROPS_BY_KEY.has(String(input || '').trim().toLowerCase());
+}
+
+export function getTeamPropByKey(input) {
+  const key = String(input || '').trim().toLowerCase();
+  return TEAMS_PROPS_BY_KEY.get(key) || null;
+}
+
+export function getTeamsPropsCatalog({ side = '', half = '', metric = '', q = '' } = {}) {
+  const sideFilter = String(side || '').trim().toUpperCase();
+  const halfFilter = String(half || '').trim().toUpperCase();
+  const metricFilter = String(metric || '').trim().toLowerCase();
+  const query = String(q || '').trim().toLowerCase();
+
+  let markets = [...TEAMS_PROPS_MARKETS];
+  if (sideFilter && sideFilter !== 'ALL') {
+    markets = markets.filter((m) => {
+      if (sideFilter === 'HOME') return m.side === 'HOME' || m.side === '1ST_HALF_HOME';
+      if (sideFilter === 'AWAY') return m.side === 'AWAY' || m.side === '1ST_HALF_AWAY';
+      if (sideFilter === 'TEAM') return m.side === null || m.side_scope === 'TEAM';
+      return m.side === sideFilter;
+    });
+  }
+  if (halfFilter && (halfFilter === 'FT' || halfFilter === '1H')) {
+    markets = markets.filter((m) => m.half_scope === halfFilter);
+  }
+  if (metricFilter && metricFilter !== 'all') {
+    markets = markets.filter((m) => m.metric === metricFilter);
+  }
+  if (query) {
+    const tokens = query.split(/\s+/).filter(Boolean);
+    markets = markets.filter((m) => {
+      const hay = `${m.market_key} ${m.name} ${m.metric} ${m.side || 'team'} ${m.half_scope} ${m.lines.join(' ')}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    });
+  }
+
+  return {
+    ok: true,
+    market_group: TEAMS_PROPS_MARKET_GROUP,
+    totalMarkets: TEAMS_PROPS_MARKETS.length,
+    filteredCount: markets.length,
+    markets,
+  };
+}
 
 export function normalizeTargetMarketInput(input) {
   if (input === null || input === undefined) return null;
@@ -599,6 +727,10 @@ export function getMarketByIdOrName(input) {
   if (!clean) return null;
   if (MARKET_BY_ID.has(clean)) return MARKET_BY_ID.get(clean);
   const lower = clean.toLowerCase();
+  if (TEAMS_PROPS_BY_KEY.has(lower)) {
+    const tp = TEAMS_PROPS_BY_KEY.get(lower);
+    return { ...tp, defaultPredictable: false, requiresGranularFeed: true };
+  }
   if (MARKET_BY_LOWER_NAME.has(lower)) return MARKET_BY_LOWER_NAME.get(lower);
 
   const normalized = lower
@@ -607,6 +739,10 @@ export function getMarketByIdOrName(input) {
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
   if (MARKET_BY_ID.has(normalized)) return MARKET_BY_ID.get(normalized);
+  if (TEAMS_PROPS_BY_KEY.has(normalized)) {
+    const tp = TEAMS_PROPS_BY_KEY.get(normalized);
+    return { ...tp, defaultPredictable: false, requiresGranularFeed: true };
+  }
 
   // Word-bounded exact market name match (longest name first, never partial word substrings)
   const sorted = [...ALL_MARKETS].sort((a, b) => b.name.length - a.name.length);
@@ -734,7 +870,11 @@ export function resolveExplicitLockedMarket(
  * Returns full catalog grouped by category with optional category filter & search query.
  * Used by `GET /api/markets`.
  */
-export function getMarketCatalog({ category = '', q = '', search = '' } = {}) {
+export function getMarketCatalog({ category = '', group = '', q = '', search = '' } = {}) {
+  const groupFilter = String(group || '').trim().toUpperCase();
+  if (groupFilter === TEAMS_PROPS_MARKET_GROUP) {
+    return getTeamsPropsCatalog({ q: q || search || '' });
+  }
   const catFilter = String(category || '').trim().toLowerCase();
   const query = String(q || search || '').trim().toLowerCase();
 
@@ -771,9 +911,11 @@ export function getMarketCatalog({ category = '', q = '', search = '' } = {}) {
   return {
     ok: true,
     totalMarkets: ALL_MARKETS.length,
+    teamsPropsCount: TEAMS_PROPS_MARKETS.length,
     filteredCount: filtered.length,
     matchedMarkets: filtered.length,
     activeCategory: catFilter || null,
+    activeGroup: groupFilter || null,
     query: query || null,
     categories: groupedCategories,
     grouped: groupedCategories,

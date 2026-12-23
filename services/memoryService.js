@@ -24,6 +24,11 @@ import {
   formatZambiaIsoNow,
   formatZambiaTimeCAT,
 } from './zambiaTime.js';
+import {
+  evaluateDataStatus,
+  resolveTeamCrest,
+  sanitizeRemoteCrestUrl,
+} from './crestResolver.js';
 
 const require = createRequire(import.meta.url);
 
@@ -205,6 +210,7 @@ class MemoryDatabaseAdapter {
       team_elo_ratings: [],
       provider_lookup_cache: [],
       provider_cooldowns: [],
+      market_odds_snapshots: [],
     };
     this.init();
   }
@@ -315,6 +321,12 @@ class MemoryDatabaseAdapter {
       ['is_final_locked', 'INTEGER NOT NULL DEFAULT 0'],
       ['verification_source', "TEXT NOT NULL DEFAULT ''"],
       ['final_status', "TEXT NOT NULL DEFAULT ''"],
+      ['home_team_id', 'TEXT'],
+      ['away_team_id', 'TEXT'],
+      ['home_crest_url', 'TEXT'],
+      ['away_crest_url', 'TEXT'],
+      ['data_source', "TEXT NOT NULL DEFAULT ''"],
+      ['fetched_at', 'TEXT'],
     ];
     for (const [colName, colDef] of additions) {
       if (!existing.has(colName.toLowerCase())) {
@@ -360,6 +372,12 @@ class MemoryDatabaseAdapter {
       ['resolution_provider', 'TEXT'],
       ['settled_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['status_reason', 'TEXT'],
+      ['home_team_id', 'TEXT'],
+      ['away_team_id', 'TEXT'],
+      ['home_crest_url', 'TEXT'],
+      ['away_crest_url', 'TEXT'],
+      ['data_source', "TEXT NOT NULL DEFAULT ''"],
+      ['fetched_at', 'TEXT'],
     ];
     for (const [colName, colDef] of additions) {
       if (!existing.has(colName.toLowerCase())) {
@@ -693,6 +711,46 @@ class MemoryDatabaseAdapter {
 
       CREATE INDEX IF NOT EXISTS idx_zmw_slip_legs_slip
         ON zmw_slip_legs (slip_id, id);
+
+      CREATE TABLE IF NOT EXISTS team_crests (
+        team_id TEXT PRIMARY KEY,
+        team_key TEXT NOT NULL,
+        team_name TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT '',
+        crest_url TEXT,
+        data_source TEXT NOT NULL DEFAULT 'missing',
+        fetched_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_team_crests_key
+        ON team_crests (team_key);
+
+      CREATE INDEX IF NOT EXISTS idx_team_crests_provider
+        ON team_crests (provider, team_key);
+
+      CREATE TABLE IF NOT EXISTS market_odds_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fixture_id TEXT NOT NULL,
+        market_key TEXT NOT NULL,
+        market_group TEXT NOT NULL DEFAULT 'TEAMS_PROPS',
+        line_value REAL,
+        line_key TEXT NOT NULL DEFAULT 'null',
+        over_odds REAL,
+        under_odds REAL,
+        is_locked INTEGER NOT NULL DEFAULT 1,
+        provider_source TEXT NOT NULL DEFAULT 'unavailable',
+        fetched_at_cat TEXT NOT NULL,
+        provenance TEXT NOT NULL DEFAULT 'no_live_feed_line',
+        raw_payload_json TEXT,
+        updated_at TEXT NOT NULL,
+        UNIQUE(fixture_id, market_key, line_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_market_odds_fixture_group
+        ON market_odds_snapshots (fixture_id, market_group, market_key);
+
+      CREATE INDEX IF NOT EXISTS idx_market_odds_updated
+        ON market_odds_snapshots (updated_at DESC);
     `);
   }
 
@@ -933,6 +991,26 @@ class MemoryDatabaseAdapter {
       is_final_locked: lockFlag,
       verification_source: verificationSource,
       final_status: finalStatus,
+      home_team_id:
+        row.home_team_id !== undefined && row.home_team_id !== null
+          ? String(row.home_team_id).trim()
+          : null,
+      away_team_id:
+        row.away_team_id !== undefined && row.away_team_id !== null
+          ? String(row.away_team_id).trim()
+          : null,
+      home_crest_url:
+        sanitizeRemoteCrestUrl(row.home_crest_url) ||
+        (typeof row.home_crest_url === 'string' && row.home_crest_url.startsWith('/assets/crests/')
+          ? row.home_crest_url
+          : null),
+      away_crest_url:
+        sanitizeRemoteCrestUrl(row.away_crest_url) ||
+        (typeof row.away_crest_url === 'string' && row.away_crest_url.startsWith('/assets/crests/')
+          ? row.away_crest_url
+          : null),
+      data_source: String(row.data_source || verificationSource || '').trim().slice(0, 80),
+      fetched_at: row.fetched_at ? String(row.fetched_at).trim() : nowIso,
       updated_at: nowIso,
     };
 
@@ -1014,8 +1092,10 @@ class MemoryDatabaseAdapter {
           goal_minutes_json, events_json,
           raw_summary, source_url,
           is_final_locked, verification_source, final_status,
+          home_team_id, away_team_id, home_crest_url, away_crest_url,
+          data_source, fetched_at,
           updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(match_id) DO UPDATE SET
           competition = CASE
             WHEN excluded.competition != 'Global Football' AND excluded.competition != 'Web Search Archive' THEN excluded.competition
@@ -1078,6 +1158,15 @@ class MemoryDatabaseAdapter {
             WHEN COALESCE(match_history.final_status, '') = '' OR ? = 1 THEN excluded.final_status
             ELSE match_history.final_status
           END,
+          home_team_id = COALESCE(excluded.home_team_id, match_history.home_team_id),
+          away_team_id = COALESCE(excluded.away_team_id, match_history.away_team_id),
+          home_crest_url = COALESCE(excluded.home_crest_url, match_history.home_crest_url),
+          away_crest_url = COALESCE(excluded.away_crest_url, match_history.away_crest_url),
+          data_source = CASE
+            WHEN excluded.data_source != '' THEN excluded.data_source
+            ELSE match_history.data_source
+          END,
+          fetched_at = COALESCE(excluded.fetched_at, match_history.fetched_at),
           updated_at = excluded.updated_at
       `);
       const corrBit = appliedOfficialCorrection ? 1 : 0;
@@ -1111,6 +1200,12 @@ class MemoryDatabaseAdapter {
         record.is_final_locked,
         record.verification_source,
         record.final_status,
+        record.home_team_id,
+        record.away_team_id,
+        record.home_crest_url,
+        record.away_crest_url,
+        record.data_source,
+        record.fetched_at,
         record.updated_at,
         corrBit,
         corrBit,
@@ -1225,6 +1320,12 @@ class MemoryDatabaseAdapter {
       resolution_provider: row.resolution_provider ? String(row.resolution_provider).trim() : null,
       settled_count: Number.isInteger(row.settled_count) ? Math.max(0, row.settled_count) : null,
       status_reason: row.status_reason ? String(row.status_reason).trim().slice(0, 180) : null,
+      home_team_id: row.home_team_id !== undefined && row.home_team_id !== null ? String(row.home_team_id).trim() : null,
+      away_team_id: row.away_team_id !== undefined && row.away_team_id !== null ? String(row.away_team_id).trim() : null,
+      home_crest_url: sanitizeRemoteCrestUrl(row.home_crest_url) || (typeof row.home_crest_url === 'string' && row.home_crest_url.startsWith('/assets/crests/') ? row.home_crest_url : null),
+      away_crest_url: sanitizeRemoteCrestUrl(row.away_crest_url) || (typeof row.away_crest_url === 'string' && row.away_crest_url.startsWith('/assets/crests/') ? row.away_crest_url : null),
+      data_source: String(row.data_source || row.resolution_provider || '').trim().slice(0, 80),
+      fetched_at: row.fetched_at ? String(row.fetched_at).trim() : nowIso,
     };
 
     if (!record.match_id || !record.home_team || !record.away_team) return null;
@@ -1245,8 +1346,10 @@ class MemoryDatabaseAdapter {
             status, elapsed_minute, home_score, away_score, ht_score,
             stats_json, events_json, last_updated,
             kickoff_utc, retry_count, next_retry_at, pending_since,
-            resolution_tier, resolution_provider, settled_count, status_reason
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            resolution_tier, resolution_provider, settled_count, status_reason,
+            home_team_id, away_team_id, home_crest_url, away_crest_url,
+            data_source, fetched_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(match_id) DO UPDATE SET
             competition = CASE
               WHEN excluded.competition != 'Global Football' THEN excluded.competition
@@ -1277,7 +1380,16 @@ class MemoryDatabaseAdapter {
             resolution_tier = COALESCE(excluded.resolution_tier, live_matches_state.resolution_tier),
             resolution_provider = COALESCE(excluded.resolution_provider, live_matches_state.resolution_provider),
             settled_count = COALESCE(excluded.settled_count, live_matches_state.settled_count),
-            status_reason = COALESCE(excluded.status_reason, live_matches_state.status_reason)
+            status_reason = COALESCE(excluded.status_reason, live_matches_state.status_reason),
+            home_team_id = COALESCE(excluded.home_team_id, live_matches_state.home_team_id),
+            away_team_id = COALESCE(excluded.away_team_id, live_matches_state.away_team_id),
+            home_crest_url = COALESCE(excluded.home_crest_url, live_matches_state.home_crest_url),
+            away_crest_url = COALESCE(excluded.away_crest_url, live_matches_state.away_crest_url),
+            data_source = CASE
+              WHEN excluded.data_source != '' THEN excluded.data_source
+              ELSE live_matches_state.data_source
+            END,
+            fetched_at = COALESCE(excluded.fetched_at, live_matches_state.fetched_at)
         `)
         .run(
           record.match_id,
@@ -1302,6 +1414,12 @@ class MemoryDatabaseAdapter {
           record.resolution_provider,
           record.settled_count ?? 0,
           record.status_reason,
+          record.home_team_id,
+          record.away_team_id,
+          record.home_crest_url,
+          record.away_crest_url,
+          record.data_source,
+          record.fetched_at,
           nextRetryVal,
         );
       return record;
@@ -2112,6 +2230,20 @@ export function hydrateLiveMatchRow(row) {
     resolutionProvider: row.resolution_provider || null,
     settledCount: Number.isInteger(row.settled_count) ? row.settled_count : 0,
     statusReason: row.status_reason || null,
+    homeTeamId: row.home_team_id || null,
+    awayTeamId: row.away_team_id || null,
+    homeCrestUrl: resolveTeamCrest({
+      teamId: row.home_team_id || null,
+      provider: row.data_source || row.resolution_provider || '',
+      apiCrestUrl: row.home_crest_url || null,
+    }).url,
+    awayCrestUrl: resolveTeamCrest({
+      teamId: row.away_team_id || null,
+      provider: row.data_source || row.resolution_provider || '',
+      apiCrestUrl: row.away_crest_url || null,
+    }).url,
+    data_source: row.data_source || row.resolution_provider || 'unverified',
+    fetched_at: row.fetched_at || row.last_updated || null,
     lastUpdated: row.last_updated,
   };
 }
@@ -4869,7 +5001,12 @@ function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures =
   const lower = String(reason || '').toLowerCase();
   const code = Number(httpStatus || 0);
 
-  if (code === 432 || lower.includes('usage limit')) {
+  if (
+    code === 432 ||
+    lower.includes('usage limit') ||
+    lower.includes('not enough credits') ||
+    lower.includes('account is suspended')
+  ) {
     return 6 * 60 * 60 * 1000;
   }
 
@@ -4877,7 +5014,6 @@ function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures =
     code === 401 ||
     code === 402 ||
     (code === 403 && !lower.includes('duckduckgo')) ||
-    lower.includes('account is suspended') ||
     lower.includes('invalid token') ||
     lower.includes('api token is invalid') ||
     lower.includes('quota')
@@ -4890,6 +5026,13 @@ function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures =
   }
 
   if (code === 429 || lower.includes('rate limit') || lower.includes('rate-limit')) {
+    const waitMatch = lower.match(/wait\s+(\d+)\s*seconds?/);
+    if (waitMatch) {
+      const waitSec = Number(waitMatch[1]);
+      if (Number.isFinite(waitSec) && waitSec > 0) {
+        return Math.min(300000, Math.max(15000, (waitSec + 3) * 1000));
+      }
+    }
     const mult = Math.min(5, Math.max(1, Number(consecutiveFailures) || 1));
     return mult * 90 * 1000;
   }
@@ -4904,7 +5047,8 @@ function resolveDefaultCooldownMs(httpStatus, reason = '', consecutiveFailures =
     lower.includes('fetch failed') ||
     Number(consecutiveFailures) >= 2
   ) {
-    return 2 * 60 * 1000;
+    const mult = Math.min(8, Math.max(1, Number(consecutiveFailures) || 1));
+    return mult * 2 * 60 * 1000;
   }
 
   return 0;
@@ -5014,12 +5158,21 @@ export function recordProviderCooldown(
   const updatedAtCat = `${formatZambiaDate(now)} ${formatZambiaTimeCAT(now)}`;
   const updatedAtUtc = now.toISOString();
 
+  const normalizedStatus =
+    httpStatus !== null &&
+    httpStatus !== undefined &&
+    httpStatus !== '' &&
+    Number.isFinite(Number(httpStatus)) &&
+    Number(httpStatus) > 0
+      ? Number(httpStatus)
+      : null;
+
   const record = {
     providerName: key,
     coolingDown: cooldownUntilMs > nowMs,
     cooldownUntilMs,
     remainingMs: Math.max(0, cooldownUntilMs - nowMs),
-    httpStatus: Number.isFinite(Number(httpStatus)) ? Number(httpStatus) : null,
+    httpStatus: normalizedStatus,
     reason: cleanReason,
     consecutiveFailures,
     updatedAtCat,
@@ -5158,4 +5311,792 @@ export function listProviderCooldowns() {
     }));
 }
 
+/* -------------------------------------------------------------------------- */
+/* Team Crests & Real Fixture/Match Lookup Helpers                            */
+/* -------------------------------------------------------------------------- */
 
+export function upsertTeamCrest({
+  teamId,
+  teamName,
+  provider = '',
+  apiCrestUrl = null,
+  cachedAssetPath = null,
+  fetchedAt = null,
+} = {}) {
+  adapter.init();
+  const cleanName = String(teamName || '').trim();
+  const teamKey = normalizeTeamKey(cleanName);
+  const rawId = teamId !== undefined && teamId !== null ? String(teamId).trim() : '';
+  const canonicalId = rawId
+    ? `${provider ? `${String(provider).toLowerCase().replace(/[^a-z0-9]/g, '')}:` : ''}${rawId}`
+    : teamKey
+      ? `name:${teamKey}`
+      : '';
+  if (!canonicalId || !teamKey) return null;
+
+  const resolved = resolveTeamCrest({
+    teamId: rawId || teamKey,
+    provider,
+    apiCrestUrl,
+    cachedAssetPath,
+  });
+  const ts = fetchedAt || new Date().toISOString();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      adapter.db
+        .prepare(
+          `INSERT INTO team_crests (team_id, team_key, team_name, provider, crest_url, data_source, fetched_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(team_id) DO UPDATE SET
+             team_name = excluded.team_name,
+             provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE team_crests.provider END,
+             crest_url = CASE WHEN excluded.crest_url IS NOT NULL THEN excluded.crest_url ELSE team_crests.crest_url END,
+             data_source = CASE WHEN excluded.crest_url IS NOT NULL THEN excluded.data_source ELSE team_crests.data_source END,
+             fetched_at = excluded.fetched_at`,
+        )
+        .run(
+          canonicalId,
+          teamKey,
+          cleanName || teamKey,
+          String(provider || '').trim().slice(0, 60),
+          resolved.url,
+          resolved.source,
+          ts,
+        );
+    } catch (err) {
+      logger.warn('SQLite upsertTeamCrest warning', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return {
+    team_id: canonicalId,
+    team_key: teamKey,
+    team_name: cleanName || teamKey,
+    provider: String(provider || '').trim(),
+    crest_url: resolved.url,
+    data_source: resolved.source,
+    verified: resolved.verified,
+    fetched_at: ts,
+  };
+}
+
+/**
+ * @param {{ teamId?: string | number | null, teamName?: string, provider?: string }} [params]
+ */
+export function getTeamCrest({ teamId = null, teamName = '', provider = '' } = {}) {
+  adapter.init();
+  const rawId = teamId !== undefined && teamId !== null ? String(teamId).trim() : '';
+  const teamKey = normalizeTeamKey(teamName);
+  const provSlug = provider ? String(provider).toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+
+  // Check local cached asset first for immediate zero-latency resolution
+  const localCheck = resolveTeamCrest({
+    teamId: rawId || teamKey,
+    provider,
+  });
+  if (localCheck.source === 'local_cache') {
+    return {
+      team_id: rawId || (teamKey ? `name:${teamKey}` : null),
+      team_key: teamKey,
+      crest_url: localCheck.url,
+      data_source: localCheck.source,
+      verified: true,
+      fetched_at: null,
+    };
+  }
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      let row = null;
+      if (rawId && provSlug) {
+        row = adapter.db
+          .prepare(`SELECT * FROM team_crests WHERE team_id = ? LIMIT 1`)
+          .get(`${provSlug}:${rawId}`);
+      }
+      if (!row && rawId) {
+        row = adapter.db
+          .prepare(`SELECT * FROM team_crests WHERE team_id = ? LIMIT 1`)
+          .get(rawId);
+      }
+      if (!row && teamKey) {
+        row = adapter.db
+          .prepare(
+            `SELECT * FROM team_crests
+             WHERE team_key = ? AND crest_url IS NOT NULL
+             ORDER BY fetched_at DESC
+             LIMIT 1`,
+          )
+          .get(teamKey);
+      }
+      if (row) {
+        const verified = resolveTeamCrest({
+          teamId: rawId || row.team_id,
+          provider: row.provider || provider,
+          apiCrestUrl: row.crest_url,
+        });
+        return {
+          team_id: row.team_id,
+          team_key: row.team_key,
+          team_name: row.team_name,
+          provider: row.provider,
+          crest_url: verified.url,
+          data_source: verified.source,
+          verified: verified.verified,
+          fetched_at: row.fetched_at,
+        };
+      }
+    } catch {
+      // Fall through cleanly
+    }
+  }
+
+  return {
+    team_id: rawId || null,
+    team_key: teamKey,
+    team_name: String(teamName || '').trim(),
+    provider: String(provider || '').trim(),
+    crest_url: null,
+    data_source: 'missing',
+    verified: false,
+    fetched_at: null,
+  };
+}
+
+export function getFixturesFromSqlite({ date = '', league = '', team = '', limit = 40 } = {}) {
+  adapter.init();
+  if (adapter.mode !== 'sqlite' || !adapter.db) return [];
+  const cap = Math.min(100, Math.max(1, Number(limit) || 40));
+  const conditions = [];
+  const params = [];
+
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
+    conditions.push('date = ?');
+    params.push(date.trim());
+  }
+  if (league && league.trim()) {
+    conditions.push('LOWER(competition) LIKE ?');
+    params.push(`%${league.trim().toLowerCase()}%`);
+  }
+  if (team && team.trim()) {
+    const needle = `%${team.trim().toLowerCase()}%`;
+    conditions.push('(LOWER(home_team) LIKE ? OR LOWER(away_team) LIKE ?)');
+    params.push(needle, needle);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const sql = `SELECT * FROM live_matches_state ${whereSql} ORDER BY COALESCE(kickoff_utc, date) ASC, last_updated DESC LIMIT ?`;
+
+  try {
+    const rows = adapter.db.prepare(sql).all(...params, cap);
+    return rows.map((r) => {
+      const homeCrestObj = r.home_crest_url
+        ? resolveTeamCrest({
+            teamId: r.home_team_id,
+            provider: r.data_source || r.resolution_provider || '',
+            apiCrestUrl: r.home_crest_url,
+          })
+        : getTeamCrest({
+            teamId: r.home_team_id,
+            teamName: r.home_team,
+            provider: r.data_source || r.resolution_provider || '',
+          });
+      const awayCrestObj = r.away_crest_url
+        ? resolveTeamCrest({
+            teamId: r.away_team_id,
+            provider: r.data_source || r.resolution_provider || '',
+            apiCrestUrl: r.away_crest_url,
+          })
+        : getTeamCrest({
+            teamId: r.away_team_id,
+            teamName: r.away_team,
+            provider: r.data_source || r.resolution_provider || '',
+          });
+      const dataSource = r.data_source || r.resolution_provider || 'sqlite';
+      const fetchedAt = r.fetched_at || r.last_updated || null;
+      return {
+        id: r.match_id,
+        matchId: r.match_id,
+        competition: r.competition,
+        country: r.country || '',
+        utcDate: r.kickoff_utc || r.date || '',
+        status: r.status || 'SCHEDULED',
+        elapsed: r.elapsed_minute ?? null,
+        homeTeam: r.home_team,
+        awayTeam: r.away_team,
+        homeTeamId: r.home_team_id || homeCrestObj.team_id || null,
+        awayTeamId: r.away_team_id || awayCrestObj.team_id || null,
+        homeCrestUrl: homeCrestObj.url || homeCrestObj.crest_url || null,
+        awayCrestUrl: awayCrestObj.url || awayCrestObj.crest_url || null,
+        crest_url: {
+          home: homeCrestObj.url || homeCrestObj.crest_url || null,
+          away: awayCrestObj.url || awayCrestObj.crest_url || null,
+        },
+        score:
+          Number.isInteger(r.home_score) && Number.isInteger(r.away_score)
+            ? `${r.home_score} - ${r.away_score}`
+            : null,
+        provider: dataSource,
+        data_source: dataSource,
+        fetched_at: fetchedAt,
+        dataStatus: evaluateDataStatus({
+          hasData: true,
+          dataSource,
+          fetchedAt,
+        }),
+      };
+    });
+  } catch (err) {
+    logger.warn('SQLite getFixturesFromSqlite warning', err instanceof Error ? err.message : String(err));
+    return [];
+  }
+}
+
+export function getMatchRecordById(matchId) {
+  adapter.init();
+  const cleanId = String(matchId || '').trim();
+  if (!cleanId || cleanId.length > 180) return null;
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    try {
+      const liveRow = adapter.db
+        .prepare(`SELECT * FROM live_matches_state WHERE match_id = ? LIMIT 1`)
+        .get(cleanId);
+      if (liveRow) {
+        const hydrated = hydrateLiveMatchRow(liveRow);
+        const homeCrest = hydrated.homeCrestUrl
+          ? { url: hydrated.homeCrestUrl, source: 'provider_api', verified: true }
+          : resolveTeamCrest({
+              teamId: hydrated.homeTeamId,
+              provider: hydrated.data_source,
+              apiCrestUrl: getTeamCrest({
+                teamId: hydrated.homeTeamId,
+                teamName: hydrated.homeTeam,
+                provider: hydrated.data_source,
+              }).crest_url,
+            });
+        const awayCrest = hydrated.awayCrestUrl
+          ? { url: hydrated.awayCrestUrl, source: 'provider_api', verified: true }
+          : resolveTeamCrest({
+              teamId: hydrated.awayTeamId,
+              provider: hydrated.data_source,
+              apiCrestUrl: getTeamCrest({
+                teamId: hydrated.awayTeamId,
+                teamName: hydrated.awayTeam,
+                provider: hydrated.data_source,
+              }).crest_url,
+            });
+        return {
+          ...hydrated,
+          homeCrestUrl: homeCrest.url,
+          awayCrestUrl: awayCrest.url,
+          crest_url: { home: homeCrest.url, away: awayCrest.url },
+          dataStatus: evaluateDataStatus({
+            hasData: true,
+            dataSource: hydrated.data_source,
+            fetchedAt: hydrated.fetched_at,
+          }),
+        };
+      }
+
+      const histRow = adapter.db
+        .prepare(`SELECT * FROM match_history WHERE match_id = ? LIMIT 1`)
+        .get(cleanId);
+      if (histRow) {
+        const dataSource = histRow.data_source || histRow.verification_source || 'match_history';
+        const fetchedAt = histRow.fetched_at || histRow.updated_at || null;
+        const homeCrest = getTeamCrest({
+          teamId: histRow.home_team_id,
+          teamName: histRow.home_team,
+          provider: dataSource,
+        });
+        const awayCrest = getTeamCrest({
+          teamId: histRow.away_team_id,
+          teamName: histRow.away_team,
+          provider: dataSource,
+        });
+        return {
+          matchId: histRow.match_id,
+          date: histRow.date,
+          competition: histRow.competition,
+          homeTeam: histRow.home_team,
+          awayTeam: histRow.away_team,
+          homeTeamId: histRow.home_team_id || homeCrest.team_id || null,
+          awayTeamId: histRow.away_team_id || awayCrest.team_id || null,
+          homeCrestUrl: histRow.home_crest_url || homeCrest.crest_url || null,
+          awayCrestUrl: histRow.away_crest_url || awayCrest.crest_url || null,
+          crest_url: {
+            home: histRow.home_crest_url || homeCrest.crest_url || null,
+            away: histRow.away_crest_url || awayCrest.crest_url || null,
+          },
+          status: histRow.final_status || (Number.isInteger(histRow.home_score) ? 'FT' : 'SCHEDULED'),
+          isLive: false,
+          isFinished: Number.isInteger(histRow.home_score) && Number.isInteger(histRow.away_score),
+          score: {
+            home: histRow.home_score ?? null,
+            away: histRow.away_score ?? null,
+            halftime: histRow.ht_score || null,
+          },
+          stats: {
+            possession: { home: histRow.possession_home ?? null, away: histRow.possession_away ?? null },
+            shots: { home: histRow.shots_home ?? null, away: histRow.shots_away ?? null },
+            shotsOnTarget: {
+              home: histRow.shots_on_target_home ?? null,
+              away: histRow.shots_on_target_away ?? null,
+            },
+            corners: { home: histRow.corners_home ?? null, away: histRow.corners_away ?? null },
+            cards: { home: histRow.cards_home ?? null, away: histRow.cards_away ?? null },
+            xg: { home: histRow.xg_home ?? null, away: histRow.xg_away ?? null },
+          },
+          events: safeJsonParse(histRow.events_json, []),
+          data_source: dataSource,
+          fetched_at: fetchedAt,
+          dataStatus: evaluateDataStatus({
+            hasData: true,
+            dataSource,
+            fetchedAt,
+            maxAgeMs: 365 * 24 * 60 * 60 * 1000,
+          }),
+          lastUpdated: histRow.updated_at || null,
+        };
+      }
+    } catch (err) {
+      logger.warn('SQLite getMatchRecordById warning', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Team-Prop Odds Snapshots & Real Historical Baselines                       */
+/* -------------------------------------------------------------------------- */
+
+function toLineKey(lineValue) {
+  if (lineValue === null || lineValue === undefined || lineValue === '') return 'null';
+  const num = Number(lineValue);
+  return Number.isFinite(num) ? String(Number(num.toFixed(2))) : 'null';
+}
+
+/**
+ * Idempotently stores normalized `market_odds_snapshots` rows in SQLite.
+ */
+export function upsertMarketOddsSnapshots(snapshots = []) {
+  adapter.init();
+  if (!Array.isArray(snapshots) || snapshots.length === 0) return { saved: 0 };
+  const nowIso = new Date().toISOString();
+  const fallbackCat = `${formatZambiaDate(new Date())} ${formatZambiaTimeCAT(new Date())}`;
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const stmt = adapter.db.prepare(`
+      INSERT INTO market_odds_snapshots (
+        fixture_id, market_key, market_group, line_value, line_key,
+        over_odds, under_odds, is_locked, provider_source, fetched_at_cat,
+        provenance, raw_payload_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(fixture_id, market_key, line_key) DO UPDATE SET
+        market_group = excluded.market_group,
+        line_value = excluded.line_value,
+        over_odds = excluded.over_odds,
+        under_odds = excluded.under_odds,
+        is_locked = excluded.is_locked,
+        provider_source = excluded.provider_source,
+        fetched_at_cat = excluded.fetched_at_cat,
+        provenance = excluded.provenance,
+        raw_payload_json = excluded.raw_payload_json,
+        updated_at = excluded.updated_at
+    `);
+    let saved = 0;
+    try {
+      for (const s of snapshots) {
+        if (!s || typeof s !== 'object') continue;
+        const fixtureId = String(s.fixture_id || '').trim();
+        const marketKey = String(s.market_key || '').trim().toLowerCase();
+        if (!fixtureId || !marketKey) continue;
+        const lineValue =
+          s.line_value === null || s.line_value === undefined || !Number.isFinite(Number(s.line_value))
+            ? null
+            : Number(Number(s.line_value).toFixed(2));
+        const lineKey = s.line_key || toLineKey(lineValue);
+        const overOdds =
+          s.over_odds === null || s.over_odds === undefined || !Number.isFinite(Number(s.over_odds))
+            ? null
+            : Number(Number(s.over_odds).toFixed(3));
+        const underOdds =
+          s.under_odds === null || s.under_odds === undefined || !Number.isFinite(Number(s.under_odds))
+            ? null
+            : Number(Number(s.under_odds).toFixed(3));
+        const isLocked = s.is_locked ? 1 : 0;
+        stmt.run(
+          fixtureId,
+          marketKey,
+          String(s.market_group || 'TEAMS_PROPS').trim().toUpperCase(),
+          lineValue,
+          lineKey,
+          overOdds,
+          underOdds,
+          isLocked,
+          String(s.provider_source || 'unavailable').trim(),
+          String(s.fetched_at_cat || fallbackCat).trim(),
+          String(s.provenance || 'no_live_feed_line').trim(),
+          typeof s.raw_payload_json === 'string' ? s.raw_payload_json.slice(0, 1200) : null,
+          String(s.updated_at || nowIso),
+        );
+        saved += 1;
+      }
+      return { saved };
+    } catch (err) {
+      logger.warn('SQLite upsertMarketOddsSnapshots warning', err instanceof Error ? err.message : String(err));
+      return { saved, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  // JSON fallback
+  let saved = 0;
+  for (const s of snapshots) {
+    if (!s || !s.fixture_id || !s.market_key) continue;
+    const lineValue =
+      s.line_value === null || s.line_value === undefined || !Number.isFinite(Number(s.line_value))
+        ? null
+        : Number(Number(s.line_value).toFixed(2));
+    const lineKey = s.line_key || toLineKey(lineValue);
+    const idx = adapter.jsonStore.market_odds_snapshots.findIndex(
+      (r) =>
+        r.fixture_id === s.fixture_id &&
+        r.market_key === s.market_key &&
+        r.line_key === lineKey,
+    );
+    const row = {
+      fixture_id: String(s.fixture_id),
+      market_key: String(s.market_key).toLowerCase(),
+      market_group: String(s.market_group || 'TEAMS_PROPS').toUpperCase(),
+      line_value: lineValue,
+      line_key: lineKey,
+      over_odds: Number.isFinite(Number(s.over_odds)) ? Number(Number(s.over_odds).toFixed(3)) : null,
+      under_odds: Number.isFinite(Number(s.under_odds)) ? Number(Number(s.under_odds).toFixed(3)) : null,
+      is_locked: Boolean(s.is_locked),
+      provider_source: String(s.provider_source || 'unavailable'),
+      fetched_at_cat: String(s.fetched_at_cat || fallbackCat),
+      provenance: String(s.provenance || 'no_live_feed_line'),
+      updated_at: nowIso,
+    };
+    if (idx >= 0) adapter.jsonStore.market_odds_snapshots[idx] = row;
+    else adapter.jsonStore.market_odds_snapshots.push(row);
+    saved += 1;
+  }
+  return { saved };
+}
+
+/**
+ * Fetches persisted `market_odds_snapshots` for a fixture (optionally filtered
+ * by `group` and/or `marketKey`).
+ */
+export function getMarketOddsSnapshots({ fixtureId = '', group = 'TEAMS_PROPS', marketKey = '' } = {}) {
+  adapter.init();
+  const cleanFixtureId = String(fixtureId || '').trim();
+  if (!cleanFixtureId) return [];
+  const cleanGroup = String(group || '').trim().toUpperCase();
+  const cleanKey = String(marketKey || '').trim().toLowerCase();
+
+  if (adapter.mode === 'sqlite' && adapter.db) {
+    const conds = ['fixture_id = ?'];
+    const params = [cleanFixtureId];
+    if (cleanGroup && cleanGroup !== 'ALL') {
+      conds.push('market_group = ?');
+      params.push(cleanGroup);
+    }
+    if (cleanKey) {
+      conds.push('market_key = ?');
+      params.push(cleanKey);
+    }
+    try {
+      const rows = adapter.db
+        .prepare(
+          `SELECT fixture_id, market_key, market_group, line_value, line_key,
+                  over_odds, under_odds, is_locked, provider_source, fetched_at_cat,
+                  provenance, updated_at
+           FROM market_odds_snapshots
+           WHERE ${conds.join(' AND ')}
+           ORDER BY market_key ASC, COALESCE(line_value, 999999) ASC`,
+        )
+        .all(...params);
+      return rows.map((r) => ({
+        ...r,
+        is_locked: Boolean(r.is_locked),
+      }));
+    } catch (err) {
+      logger.warn('SQLite getMarketOddsSnapshots warning', err instanceof Error ? err.message : String(err));
+      return [];
+    }
+  }
+
+  return (adapter.jsonStore.market_odds_snapshots || []).filter((r) => {
+    if (r.fixture_id !== cleanFixtureId) return false;
+    if (cleanGroup && cleanGroup !== 'ALL' && r.market_group !== cleanGroup) return false;
+    if (cleanKey && r.market_key !== cleanKey) return false;
+    return true;
+  });
+}
+
+function aggregateSingleTeamPropBaselines(teamName, limit = 25) {
+  const emptySide = {
+    per90: {
+      shots: null,
+      shots_on_target: null,
+      fouls: null,
+      tackles: null,
+      offsides: null,
+      goal_kicks: null,
+      throw_ins: null,
+      woodwork: null,
+      posts_crossbars: null,
+      assists: null,
+    },
+    firstHalf: {
+      shots: null,
+      shots_on_target: null,
+      fouls: null,
+      tackles: null,
+      offsides: null,
+      goal_kicks: null,
+      throw_ins: null,
+      woodwork: null,
+      posts_crossbars: null,
+      assists: null,
+    },
+    sampleCounts: {},
+    matchesAnalyzed: 0,
+  };
+
+  if (adapter.mode !== 'sqlite' || !adapter.db || !teamName) return emptySide;
+  const display = resolveCanonicalTeamDisplayName(teamName) || String(teamName).trim();
+  const teamKey = normalizeTeamKey(display);
+  const candidates = new Set([String(teamName).trim(), display]);
+  if (teamKey) {
+    const dir = adapter.ensureTeamDirectory();
+    const rawSet = dir?.byTeamKey?.get(teamKey);
+    if (rawSet) {
+      for (const r of rawSet) candidates.add(r);
+    }
+  }
+  const names = [...candidates].filter(Boolean).slice(0, 12);
+  if (names.length === 0) return emptySide;
+  const placeholders = names.map(() => '?').join(', ');
+
+  const buckets = {
+    shots: [],
+    shots_on_target: [],
+    fouls: [],
+    offsides: [],
+  };
+  let matchesAnalyzed = 0;
+
+  try {
+    // 1. Read verified team stat logs from `historical_match_stats`
+    const statRows = adapter.db
+      .prepare(
+        `SELECT shots_total, shots_on_target, fouls, offsides
+         FROM historical_match_stats
+         WHERE team_name IN (${placeholders})
+         LIMIT ?`,
+      )
+      .all(...names, Math.max(10, Math.min(80, Number(limit) || 25)));
+
+    for (const r of statRows) {
+      if (Number.isFinite(r.shots_total)) buckets.shots.push(Number(r.shots_total));
+      if (Number.isFinite(r.shots_on_target)) buckets.shots_on_target.push(Number(r.shots_on_target));
+      if (Number.isFinite(r.fouls)) buckets.fouls.push(Number(r.fouls));
+      if (Number.isFinite(r.offsides)) buckets.offsides.push(Number(r.offsides));
+    }
+    matchesAnalyzed = statRows.length;
+
+    // 2. Supplement shots & SOT from `match_history` when granular rows are sparse
+    if (buckets.shots.length < 6 || buckets.shots_on_target.length < 6) {
+      const histRows = adapter.db
+        .prepare(
+          `SELECT home_team, away_team, shots_home, shots_away, shots_on_target_home, shots_on_target_away
+           FROM match_history
+           WHERE (home_team IN (${placeholders}) OR away_team IN (${placeholders}))
+             AND (shots_home IS NOT NULL OR shots_on_target_home IS NOT NULL)
+           ORDER BY date DESC
+           LIMIT ?`,
+        )
+        .all(...names, ...names, Math.max(10, Math.min(60, Number(limit) || 25)));
+      const lowerSet = new Set(names.map((n) => n.toLowerCase()));
+      for (const r of histRows) {
+        const isHome = lowerSet.has(String(r.home_team || '').toLowerCase());
+        const sVal = isHome ? r.shots_home : r.shots_away;
+        const sotVal = isHome ? r.shots_on_target_home : r.shots_on_target_away;
+        if (buckets.shots.length < 30 && Number.isFinite(sVal)) buckets.shots.push(Number(sVal));
+        if (buckets.shots_on_target.length < 30 && Number.isFinite(sotVal)) buckets.shots_on_target.push(Number(sotVal));
+      }
+      matchesAnalyzed = Math.max(matchesAnalyzed, histRows.length);
+    }
+  } catch (err) {
+    logger.warn('SQLite aggregateSingleTeamPropBaselines warning', err instanceof Error ? err.message : String(err));
+  }
+
+  const avg = (arr) =>
+    arr.length > 0 ? Number((arr.reduce((sum, v) => sum + v, 0) / arr.length).toFixed(2)) : null;
+
+  return {
+    per90: {
+      shots: avg(buckets.shots),
+      shots_on_target: avg(buckets.shots_on_target),
+      fouls: avg(buckets.fouls),
+      tackles: null,
+      offsides: avg(buckets.offsides),
+      goal_kicks: null,
+      throw_ins: null,
+      woodwork: null,
+      posts_crossbars: null,
+      assists: null,
+    },
+    firstHalf: {
+      ...emptySide.firstHalf,
+    },
+    sampleCounts: {
+      shots: buckets.shots.length,
+      shots_on_target: buckets.shots_on_target.length,
+      fouls: buckets.fouls.length,
+      offsides: buckets.offsides.length,
+      tackles: 0,
+      goal_kicks: 0,
+      throw_ins: 0,
+      woodwork: 0,
+      posts_crossbars: 0,
+      assists: 0,
+    },
+    matchesAnalyzed,
+  };
+}
+
+/**
+ * Computes real SQLite historical per-90 team-prop baselines for Home & Away.
+ * Metrics absent from SQLite remain strictly `null` (zero fabricated stats).
+ */
+export function getTeamPropHistoricalBaselines({ homeTeam = '', awayTeam = '', limit = 25 } = {}) {
+  adapter.init();
+  const home = aggregateSingleTeamPropBaselines(homeTeam, limit);
+  const away = aggregateSingleTeamPropBaselines(awayTeam, limit);
+  return {
+    home,
+    away,
+    team: {
+      per90: {
+        shots: null,
+        shots_on_target: null,
+        fouls: null,
+        tackles: null,
+        offsides: null,
+        goal_kicks: null,
+        throw_ins: null,
+        woodwork: null,
+        posts_crossbars: null,
+        assists: null,
+      },
+      firstHalf: {
+        shots: null,
+        shots_on_target: null,
+        fouls: null,
+        tackles: null,
+        offsides: null,
+        goal_kicks: null,
+        throw_ins: null,
+        woodwork: null,
+        posts_crossbars: null,
+        assists: null,
+      },
+      sampleCounts: { assists: 0 },
+      matchesAnalyzed: Math.min(home.matchesAnalyzed, away.matchesAnalyzed),
+    },
+    source: 'sqlite_history',
+    generatedAtCat: `${formatZambiaDate(new Date())} ${formatZambiaTimeCAT(new Date())}`,
+  };
+}
+
+/**
+ * Computes real SQLite historical goals & corners per-match averages for Home & Away.
+ * Values absent from `match_history` remain strictly `null` (zero fabricated defaults).
+ */
+export function getMatchGoalsAndCornersBaselines({ homeTeam = '', awayTeam = '', limit = 25 } = {}) {
+  adapter.init();
+  const safeLimit = Math.max(5, Math.min(60, Number(limit) || 25));
+
+  const querySingleTeam = (teamName) => {
+    const empty = {
+      goalsAvg: null,
+      goalsSamples: 0,
+      cornersAvg: null,
+      cornersSamples: 0,
+    };
+    if (adapter.mode !== 'sqlite' || !adapter.db || !teamName) return empty;
+    const display = resolveCanonicalTeamDisplayName(teamName) || String(teamName).trim();
+    const teamKey = normalizeTeamKey(display);
+    const candidates = new Set([String(teamName).trim(), display]);
+    if (teamKey) {
+      const dir = adapter.ensureTeamDirectory();
+      const rawSet = dir?.byTeamKey?.get(teamKey);
+      if (rawSet) {
+        for (const r of rawSet) candidates.add(r);
+      }
+    }
+    const names = [...candidates].filter(Boolean).slice(0, 12);
+    if (names.length === 0) return empty;
+    const placeholders = names.map(() => '?').join(', ');
+    const lowerSet = new Set(names.map((n) => n.toLowerCase()));
+
+    const goals = [];
+    const corners = [];
+    try {
+      const rows = adapter.db
+        .prepare(
+          `SELECT home_team, away_team, home_score, away_score, corners_home, corners_away
+           FROM match_history
+           WHERE (home_team IN (${placeholders}) OR away_team IN (${placeholders}))
+             AND (home_score IS NOT NULL AND away_score IS NOT NULL)
+           ORDER BY date DESC
+           LIMIT ?`,
+        )
+        .all(...names, ...names, safeLimit);
+
+      for (const r of rows) {
+        const isHome = lowerSet.has(String(r.home_team || '').toLowerCase());
+        const gVal = isHome ? r.home_score : r.away_score;
+        const cVal = isHome ? r.corners_home : r.corners_away;
+        if (Number.isFinite(Number(gVal)) && gVal !== null) goals.push(Number(gVal));
+        if (Number.isFinite(Number(cVal)) && cVal !== null) corners.push(Number(cVal));
+      }
+    } catch (err) {
+      logger.warn(
+        'SQLite getMatchGoalsAndCornersBaselines warning',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+
+    const avg = (arr) =>
+      arr.length > 0 ? Number((arr.reduce((sum, v) => sum + v, 0) / arr.length).toFixed(2)) : null;
+
+    return {
+      goalsAvg: avg(goals),
+      goalsSamples: goals.length,
+      cornersAvg: avg(corners),
+      cornersSamples: corners.length,
+    };
+  };
+
+  const home = querySingleTeam(homeTeam);
+  const away = querySingleTeam(awayTeam);
+
+  return {
+    homeGoalsAvg: home.goalsAvg,
+    homeGoalsSamples: home.goalsSamples,
+    awayGoalsAvg: away.goalsAvg,
+    awayGoalsSamples: away.goalsSamples,
+    homeCornersAvg: home.cornersAvg,
+    homeCornersSamples: home.cornersSamples,
+    awayCornersAvg: away.cornersAvg,
+    awayCornersSamples: away.cornersSamples,
+    source: 'sqlite_history',
+  };
+}

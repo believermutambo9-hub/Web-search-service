@@ -1,21 +1,30 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
   Copy,
+  Download,
+  Globe,
+  Hash,
+  Info,
   Layers,
+  Plus,
   RefreshCw,
+  Search,
+  Upload,
   Wallet,
 } from 'lucide-react';
 import type {
+  BetSlipLeg,
   BetSlipResponse,
   CatalogMarketItem,
   ResultsSummaryResponse,
   StagedZmwLeg,
   TrackedSlipGroup,
 } from '../types/chat';
+import { copyTextWithFallback } from '../lib/slipConvert';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
 import { MarketCatalogBrowser } from './MarketCatalogBrowser';
 import { ZmwBankrollTracker } from './ZmwBankrollTracker';
@@ -26,6 +35,7 @@ interface BetSlipViewProps {
   stagedZmwLegs?: StagedZmwLeg[];
   onUpdateStagedZmwLegs?: (legs: StagedZmwLeg[]) => void;
   onClearStagedZmwLegs?: () => void;
+  onSwapPoolChange?: (legs: BetSlipLeg[]) => void;
 }
 
 const MARKET_MODE_OPTIONS = [
@@ -40,6 +50,7 @@ const MARKET_MODE_OPTIONS = [
   { value: 'shots_tackles_fouls', label: 'Cat 5: Shots, SOT, Tackles & Fouls (27)' },
   { value: 'cards_bookings', label: 'Cat 6: Cards, Bookings & Sending Offs (17)' },
   { value: 'player_props', label: 'Cat 7: Player Props (22)' },
+  { value: 'teams_props', label: 'TEAMS_PROPS: All 27 Team Prop Markets (Strict Gate)' },
   { value: 'double_chance', label: 'Double Chance Only' },
   { value: '1x2', label: 'Match Winner (1X2)' },
   { value: 'halves', label: '1st Half Goals' },
@@ -55,27 +66,61 @@ const MIN_HIT_RATE_OPTIONS = [
   { value: 85, label: 'Min 85%' },
 ];
 
+const GATE_MODE_OPTIONS = [
+  { value: 'strict_fallback', label: 'STRICT + Fallback' },
+  { value: 'strict_only', label: 'STRICT Only' },
+  { value: 'relaxed', label: 'RELAXED (65% / 6w)' },
+] as const;
+
+type GateModeOption = (typeof GATE_MODE_OPTIONS)[number]['value'];
+
+const WINDOW_HOURS_OPTIONS = [
+  { value: 24, label: '24h Window' },
+  { value: 48, label: '48h Window' },
+  { value: 72, label: '72h Window' },
+  { value: 96, label: '96h Window' },
+  { value: 168, label: '7d Window (168h)' },
+];
+
 const SLIP_SIZE_PRESETS = [3, 5, 10, 15, 20];
 
 function formatKickoffCompact(utcStr: string): string {
   return formatZambiaDateTimeCAT(utcStr);
 }
 
+function resolveGateParams(option: GateModeOption): {
+  gateMode: 'STRICT' | 'RELAXED';
+  allowRelaxedFallback: boolean;
+} {
+  if (option === 'relaxed') {
+    return { gateMode: 'RELAXED', allowRelaxedFallback: true };
+  }
+  if (option === 'strict_only') {
+    return { gateMode: 'STRICT', allowRelaxedFallback: false };
+  }
+  return { gateMode: 'STRICT', allowRelaxedFallback: true };
+}
+
 function buildCopyText(slip: BetSlipResponse): string {
   const windowStr = slip.dailyWindow?.date
     ? `${slip.dailyWindow.date} (00:00–23:59 CAT)`
     : `${slip.targetDate} (CAT)`;
+  const coverageStr = slip.coverage_status ? ` · ${slip.coverage_status}` : '';
   const lines = [
-    `${slip.brand} — ${slip.requestedSize}-Game High-Confidence Slip (${slip.slipId}) · ${windowStr}`,
+    `${slip.brand} — ${slip.requestedSize}-Game High-Confidence Slip (${slip.slipId}) · ${windowStr}${coverageStr}`,
     `Qualified: ${slip.qualifiedCount}/${slip.requestedSize} | Avg Hit: ${slip.averageLegHitRate}% | Combined Prob: ${slip.combinedEmpiricalProbability}%`,
     '---',
     ...slip.legs.map(
       (leg) =>
-        `${leg.legNumber}. ${leg.match} (${leg.competition} · ${leg.kickoffCat || formatZambiaDateTimeCAT(leg.kickoffUtc)}) — ${leg.selection} [${leg.market}] (${leg.empiricalHitRate}% | Certainty ${leg.certaintyScore}/100)`,
+        `${leg.legNumber}. ${leg.match} (${leg.competition} · ${leg.kickoffCat || formatZambiaDateTimeCAT(leg.kickoffUtc)}) — ${leg.selection} [${leg.market}] (${leg.empiricalHitRate}% | Certainty ${leg.certaintyScore}/100${leg.below_threshold ? ' · Below STRICT threshold' : ''})`,
     ),
   ];
-  if (slip.shortfallNote) {
-    lines.push('---', `Note: ${slip.shortfallNote}`);
+  if (slip.auto_widen_notice) {
+    lines.push('---', `Window Notice: ${slip.auto_widen_notice}`);
+  }
+  const reason = slip.shortfall_reason || slip.shortfallNote;
+  if (reason) {
+    lines.push('---', `Note: ${reason}`);
   }
   return lines.join('\n');
 }
@@ -86,6 +131,7 @@ export function BetSlipView({
   stagedZmwLegs,
   onUpdateStagedZmwLegs,
   onClearStagedZmwLegs,
+  onSwapPoolChange,
 }: BetSlipViewProps) {
   const [localStagedLegs, setLocalStagedLegs] = useState<StagedZmwLeg[]>([]);
   const activeStagedLegs = stagedZmwLegs ?? localStagedLegs;
@@ -100,6 +146,9 @@ export function BetSlipView({
   const [targetMarket, setTargetMarket] = useState<string>(normalizedInitialTarget);
   const [catalogOpen, setCatalogOpen] = useState<boolean>(false);
   const [minHitRate, setMinHitRate] = useState<number>(0);
+  const [gateModeOption, setGateModeOption] = useState<GateModeOption>('strict_fallback');
+  const [windowHours, setWindowHours] = useState<number>(24);
+  const [includeAllTrackedLeagues, setIncludeAllTrackedLeagues] = useState<boolean>(true);
   const [slip, setSlip] = useState<BetSlipResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -107,6 +156,400 @@ export function BetSlipView({
   const [trackedSlips, setTrackedSlips] = useState<TrackedSlipGroup[]>([]);
   const [resultsDate, setResultsDate] = useState<string>('');
   const [settlingSlips, setSettlingSlips] = useState<boolean>(false);
+
+  // Shareable & Universal Booking Code state
+  const [bookingCodeInput, setBookingCodeInput] = useState<string>('');
+  const [targetBookmaker, setTargetBookmaker] = useState<string>('apex90');
+  const [savedBookingCode, setSavedBookingCode] = useState<{
+    code: string;
+    combinedOdds: number;
+    legsCount: number;
+    slipType: string;
+  } | null>(null);
+  const [savedUniversalCode, setSavedUniversalCode] = useState<{
+    code: string;
+    baselineOdds: number;
+    legsCount: number;
+  } | null>(null);
+  const [bookingSaving, setBookingSaving] = useState<boolean>(false);
+  const [universalSaving, setUniversalSaving] = useState<boolean>(false);
+  const [bookingLookupLoading, setBookingLookupLoading] = useState<boolean>(false);
+  const [bookingMessage, setBookingMessage] = useState<string | null>(null);
+  const [loadedBookingSlip, setLoadedBookingSlip] = useState<{
+    code: string;
+    combinedOdds: number;
+    slipType: string;
+    stakeAmount: number | null;
+    accessCount: number;
+    expiresAtUtc: string;
+    legs: Array<{ matchId: string; marketId: string; outcomeId: string; odds: number }>;
+  } | null>(null);
+  const [loadedUniversalSlip, setLoadedUniversalSlip] = useState<{
+    code: string;
+    bookmaker: string;
+    nativeCode: string | null;
+    slipType: string;
+    baselineOdds: number;
+    liveMappedOdds: number | null;
+    accessCount: number;
+    expiresAtUtc: string;
+    legs: Array<{
+      canonical: {
+        homeTeam: string;
+        awayTeam: string;
+        competition: string;
+        marketKey: string;
+        selectionKey: string;
+        referenceOdds: number;
+      };
+      mapped: {
+        found: boolean;
+        nativeMatchId?: string;
+        nativeMarketId?: string;
+        nativeOutcomeId?: string;
+        liveOdds?: number;
+        status: string;
+      };
+    }>;
+  } | null>(null);
+
+  const mapMarketToCanonical = (market: string): string => {
+    const m = String(market || '').toUpperCase();
+    if (m.includes('DOUBLE CHANCE') || m === 'DC' || m.includes('1X') || m.includes('X2')) return 'DOUBLE_CHANCE';
+    if (m.includes('BTTS') || m.includes('BOTH TEAMS')) return 'BTTS';
+    if (m.includes('0.5')) return 'OU_0.5';
+    if (m.includes('1.5')) return 'OU_1.5';
+    if (m.includes('2.5')) return 'OU_2.5';
+    if (m.includes('3.5')) return 'OU_3.5';
+    if (m.includes('DNB') || m.includes('DRAW NO BET')) return 'DNB';
+    if (m.includes('HT/FT') || m.includes('HT_FT')) return 'HT_FT';
+    return '1X2';
+  };
+
+  const mapSelectionToCanonical = (selection: string): string => {
+    const s = String(selection || '').trim().toUpperCase();
+    if (s === '1' || s.includes('HOME WIN')) return 'HOME';
+    if (s === '2' || s.includes('AWAY WIN')) return 'AWAY';
+    if (s === 'X' || s === 'DRAW') return 'DRAW';
+    if (s.includes('OVER')) return 'OVER';
+    if (s.includes('UNDER')) return 'UNDER';
+    if (s.includes('YES')) return 'YES';
+    if (s.includes('NO')) return 'NO';
+    if (s.includes('1X')) return '1X';
+    if (s.includes('X2')) return 'X2';
+    if (s.includes('12')) return '12';
+    return s.slice(0, 32) || 'HOME';
+  };
+
+  const handleSaveBookingCode = async () => {
+    if (!slip || slip.legs.length === 0 || bookingSaving) return;
+    setBookingSaving(true);
+    setBookingMessage(null);
+    try {
+      const legs = slip.legs.map((leg) => ({
+        matchId: String(leg.matchId),
+        marketId: String(leg.market),
+        outcomeId: String(leg.selection),
+        odds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(4)),
+      }));
+      const res = await fetch('/api/booking-codes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          legs,
+          slipType: legs.length === 1 ? 'SINGLE' : 'MULTIPLE',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Could not generate booking code.');
+      setSavedBookingCode({
+        code: data.code,
+        combinedOdds: data.combinedOdds,
+        legsCount: data.legs.length,
+        slipType: data.slipType,
+      });
+      setBookingCodeInput(data.code);
+      setBookingMessage(`Saved ${data.slipType} code ${data.code} (${data.legs.length} legs · ${Number(data.combinedOdds).toFixed(2)}x · expires in 48h).`);
+    } catch (e) {
+      setBookingMessage(e instanceof Error ? e.message : 'Unable to save booking code.');
+    } finally {
+      setBookingSaving(false);
+    }
+  };
+
+  const handleSaveUniversalCode = async () => {
+    if (!slip || slip.legs.length === 0 || universalSaving) return;
+    setUniversalSaving(true);
+    setBookingMessage(null);
+    try {
+      const legs = slip.legs.map((leg) => ({
+        canonicalMatchId: String(leg.matchId),
+        homeTeam: leg.homeTeam,
+        awayTeam: leg.awayTeam,
+        competition: leg.competition,
+        kickoffUtc: leg.kickoffUtc,
+        marketKey: mapMarketToCanonical(leg.market),
+        selectionKey: mapSelectionToCanonical(leg.selection),
+        referenceOdds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(4)),
+      }));
+      const res = await fetch('/api/booking-codes/universal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          legs,
+          slipType: legs.length === 1 ? 'SINGLE' : 'MULTIPLE',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Could not save universal code.');
+      setSavedUniversalCode({
+        code: data.code,
+        baselineOdds: data.baselineOdds,
+        legsCount: data.legs.length,
+      });
+      setBookingCodeInput(data.code);
+      setBookingMessage(`Saved universal code ${data.code} (${data.legs.length} canonical legs · ${Number(data.baselineOdds).toFixed(2)}x baseline).`);
+    } catch (e) {
+      setBookingMessage(e instanceof Error ? e.message : 'Unable to save universal booking code.');
+    } finally {
+      setUniversalSaving(false);
+    }
+  };
+
+  // Native Bookmaker Share Code Export / Import state
+  const [nativeBookmaker, setNativeBookmaker] = useState<'sportybet' | 'betway' | '1xbet'>('sportybet');
+  const [nativeCodeInput, setNativeCodeInput] = useState<string>('');
+  const [nativeBusy, setNativeBusy] = useState<boolean>(false);
+  const [nativeCopied, setNativeCopied] = useState<boolean>(false);
+  const [nativeResult, setNativeResult] = useState<{
+    mode: 'export' | 'import';
+    bookmakerId: string;
+    universalCode: string;
+    nativeCode: string | null;
+    baselineOdds: number;
+    shareText?: string;
+    legsCount: number;
+  } | null>(null);
+
+  const buildCanonicalLegsPayload = () => {
+    if (slip && slip.legs.length > 0) {
+      return slip.legs.map((leg) => ({
+        canonicalMatchId: String(leg.matchId),
+        homeTeam: leg.homeTeam,
+        awayTeam: leg.awayTeam,
+        competition: leg.competition,
+        kickoffUtc: leg.kickoffUtc,
+        marketKey: mapMarketToCanonical(leg.market),
+        selectionKey: mapSelectionToCanonical(leg.selection),
+        referenceOdds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(4)),
+      }));
+    }
+    return activeStagedLegs.map((leg) => {
+      const dt = new Date(leg.matchDateCat);
+      return {
+        canonicalMatchId: leg.id,
+        homeTeam: leg.homeTeam,
+        awayTeam: leg.awayTeam,
+        competition: leg.competition || 'Football',
+        kickoffUtc: Number.isNaN(dt.getTime())
+          ? new Date(Date.now() + 6 * 3600_000).toISOString()
+          : dt.toISOString(),
+        marketKey: mapMarketToCanonical(leg.market),
+        selectionKey: mapSelectionToCanonical(leg.selection),
+        referenceOdds: Number(Math.max(1.01, leg.odds || 1.25).toFixed(4)),
+      };
+    });
+  };
+
+  const handleExportNativeCode = async (bookmakerId: 'sportybet' | 'betway' | '1xbet') => {
+    if (nativeBusy) return;
+    const legs = buildCanonicalLegsPayload();
+    const uCode = savedUniversalCode?.code || (bookingCodeInput.trim().toUpperCase().length >= 4 ? bookingCodeInput.trim().toUpperCase() : '');
+    if (legs.length === 0 && !uCode) {
+      setBookingMessage('Generate a slip, stage legs, or enter a universal code first to export.');
+      return;
+    }
+    setNativeBusy(true);
+    setBookingMessage(null);
+    try {
+      const res = await fetch('/api/booking-codes/native/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bookmakerId,
+          ...(uCode && legs.length === 0 ? { universalCode: uCode } : { legs }),
+          ...(nativeCodeInput.trim() ? { nativeCode: nativeCodeInput.trim().toUpperCase() } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Export failed.');
+      setNativeBookmaker(bookmakerId);
+      setNativeResult({
+        mode: 'export',
+        bookmakerId: data.bookmakerId,
+        universalCode: data.universalCode,
+        nativeCode: data.nativeCode ?? null,
+        baselineOdds: Number(data.baselineOdds),
+        shareText: data.shareText,
+        legsCount: Array.isArray(data.resolvedLegs) ? data.resolvedLegs.length : 0,
+      });
+      if (data.shareText) {
+        const copiedOk = await copyTextWithFallback(data.shareText);
+        if (copiedOk) {
+          setNativeCopied(true);
+          window.setTimeout(() => setNativeCopied(false), 2000);
+        }
+      }
+      setBookingMessage(
+        `Exported ${bookmakerId.toUpperCase()} mapping (universal ${data.universalCode})${data.nativeCode ? ` · native ${data.nativeCode}` : ''}. Copied share payload.`
+      );
+    } catch (e) {
+      setBookingMessage(e instanceof Error ? e.message : 'Unable to export native share code.');
+    } finally {
+      setNativeBusy(false);
+    }
+  };
+
+  const handleImportNativeCode = async () => {
+    const cleanNative = nativeCodeInput.trim().toUpperCase();
+    if (!cleanNative || nativeBusy) {
+      setBookingMessage('Enter a SportyBet, Betway, or 1xBet share code to import.');
+      return;
+    }
+    setNativeBusy(true);
+    setBookingMessage(null);
+    try {
+      const legs = buildCanonicalLegsPayload();
+      const existingUniversal =
+        savedUniversalCode?.code ||
+        (loadedUniversalSlip?.code ?? '');
+      const res = await fetch('/api/booking-codes/native/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bookmakerId: nativeBookmaker,
+          nativeCode: cleanNative,
+          ...(existingUniversal ? { universalCode: existingUniversal } : legs.length > 0 ? { legs } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Import failed.');
+
+      const resolved = Array.isArray(data.resolvedLegs) ? data.resolvedLegs : [];
+      setNativeResult({
+        mode: 'import',
+        bookmakerId: data.bookmakerId,
+        universalCode: data.universalCode,
+        nativeCode: data.nativeCode,
+        baselineOdds: Number(data.baselineOdds),
+        legsCount: resolved.length,
+      });
+      setBookingCodeInput(data.universalCode);
+      setLoadedUniversalSlip({
+        code: data.universalCode,
+        bookmaker: data.bookmakerId,
+        nativeCode: data.nativeCode ?? null,
+        slipType: data.slipType || 'MULTIPLE',
+        baselineOdds: Number(data.baselineOdds),
+        liveMappedOdds: data.mappedOdds !== null && data.mappedOdds !== undefined ? Number(data.mappedOdds) : null,
+        accessCount: 1,
+        expiresAtUtc: data.expiresAtUtc,
+        legs: resolved,
+      });
+      if (resolved.length > 0 && onUpdateStagedZmwLegs) {
+        const importedStaged: StagedZmwLeg[] = resolved.map((entry: {
+          canonical: {
+            homeTeam: string;
+            awayTeam: string;
+            competition: string;
+            kickoffUtc: string;
+            marketKey: string;
+            selectionKey: string;
+            referenceOdds: number;
+          };
+        }, i: number) => ({
+          id: `${data.nativeCode}-${i}-${entry.canonical.homeTeam}-${entry.canonical.awayTeam}`
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-'),
+          homeTeam: entry.canonical.homeTeam,
+          awayTeam: entry.canonical.awayTeam,
+          competition: entry.canonical.competition,
+          matchDateCat: entry.canonical.kickoffUtc,
+          market: entry.canonical.marketKey,
+          selection: entry.canonical.selectionKey,
+          certaintyScore: 0,
+          odds: Number(Math.max(1.01, Number(entry.canonical.referenceOdds) || 1.25).toFixed(4)),
+          source: 'slip_builder',
+        }));
+        onUpdateStagedZmwLegs(importedStaged);
+      }
+      setBookingMessage(
+        `${data.imported ? 'Linked & saved' : 'Loaded'} ${data.bookmakerId.toUpperCase()} code ${data.nativeCode} ↔ universal ${data.universalCode}.`
+      );
+    } catch (e) {
+      setBookingMessage(e instanceof Error ? e.message : 'Unable to import native share code.');
+    } finally {
+      setNativeBusy(false);
+    }
+  };
+
+  const handleLookupBookingCode = async () => {
+    const clean = bookingCodeInput.trim().toUpperCase();
+    if (!clean || bookingLookupLoading) return;
+    setBookingLookupLoading(true);
+    setBookingMessage(null);
+    setLoadedUniversalSlip(null);
+    try {
+      const res = await fetch(`/api/booking-codes/${encodeURIComponent(clean)}`);
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Booking code not found.');
+      setLoadedBookingSlip({
+        code: data.code,
+        combinedOdds: Number(data.combinedOdds),
+        slipType: data.slipType || 'MULTIPLE',
+        stakeAmount: data.stakeAmount ?? null,
+        accessCount: Number(data.accessCount || 0),
+        expiresAtUtc: data.expiresAtUtc,
+        legs: data.legs || [],
+      });
+    } catch (e) {
+      setLoadedBookingSlip(null);
+      setBookingMessage(e instanceof Error ? e.message : 'Unable to look up booking code.');
+    } finally {
+      setBookingLookupLoading(false);
+    }
+  };
+
+  const handleResolveUniversalCode = async () => {
+    const clean = bookingCodeInput.trim().toUpperCase();
+    if (!clean || bookingLookupLoading) return;
+    setBookingLookupLoading(true);
+    setBookingMessage(null);
+    setLoadedBookingSlip(null);
+    try {
+      const res = await fetch(
+        `/api/booking-codes/universal/${encodeURIComponent(clean)}?bookmaker=${encodeURIComponent(targetBookmaker)}`
+      );
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Universal booking code not found.');
+      setLoadedUniversalSlip({
+        code: data.code,
+        bookmaker: data.bookmaker,
+        nativeCode: data.nativeCode ?? null,
+        slipType: data.slipType || 'MULTIPLE',
+        baselineOdds: Number(data.baselineOdds),
+        liveMappedOdds: data.liveMappedOdds !== null && data.liveMappedOdds !== undefined ? Number(data.liveMappedOdds) : null,
+        accessCount: Number(data.accessCount || 0),
+        expiresAtUtc: data.expiresAtUtc,
+        legs: Array.isArray(data.legs) ? data.legs : [],
+      });
+    } catch (e) {
+      setLoadedUniversalSlip(null);
+      setBookingMessage(e instanceof Error ? e.message : 'Unable to resolve universal booking code.');
+    } finally {
+      setBookingLookupLoading(false);
+    }
+  };
 
   const loadTrackedSlips = useCallback(async (sweep = false) => {
     setSettlingSlips(true);
@@ -129,14 +572,29 @@ export function BetSlipView({
     }
   }, []);
 
+  const requestAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      requestAbortRef.current?.abort();
+    };
+  }, []);
+
   const generateSlip = useCallback(
     async (opts?: {
       size?: number;
       marketMode?: string;
       targetMarket?: string;
       minHitRate?: number;
+      gateModeOption?: GateModeOption;
+      windowHours?: number;
+      includeAllTrackedLeagues?: boolean;
       bypassCache?: boolean;
     }) => {
+      requestAbortRef.current?.abort();
+      const controller = new AbortController();
+      requestAbortRef.current = controller;
+
       const targetSize = opts?.size ?? size;
       const targetMode = opts?.marketMode ?? marketMode;
       const rawResolvedTarget = opts?.targetMarket !== undefined ? opts.targetMarket : targetMarket;
@@ -145,6 +603,10 @@ export function BetSlipView({
           ? rawResolvedTarget.trim()
           : '';
       const targetMin = opts?.minHitRate ?? minHitRate;
+      const activeGateOpt = opts?.gateModeOption ?? gateModeOption;
+      const { gateMode, allowRelaxedFallback } = resolveGateParams(activeGateOpt);
+      const targetWindowHours = opts?.windowHours ?? windowHours;
+      const targetAllLeagues = opts?.includeAllTrackedLeagues ?? includeAllTrackedLeagues;
 
       setLoading(true);
       setErrorMsg(null);
@@ -152,11 +614,17 @@ export function BetSlipView({
         const res = await fetch('/api/slips/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             size: targetSize,
             marketMode: targetMode,
             targetMarket: resolvedTarget || null,
             minHitRate: targetMin,
+            gateMode,
+            allowRelaxedFallback,
+            windowHours: targetWindowHours,
+            autoWidenWindow: true,
+            includeAllTrackedLeagues: targetAllLeagues,
             bypassCache: Boolean(opts?.bypassCache),
           }),
         });
@@ -164,15 +632,36 @@ export function BetSlipView({
         if (!res.ok || !data.ok) {
           throw new Error(data.error || `Request failed (${res.status})`);
         }
+        if (controller.signal.aborted) return;
+
         setSlip(data);
+        if (onSwapPoolChange && Array.isArray(data.legs)) {
+          onSwapPoolChange(data.legs);
+        }
         void loadTrackedSlips(false);
-      } catch (err) {
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
         setErrorMsg(err instanceof Error ? err.message : 'Unable to generate bet slip.');
       } finally {
-        setLoading(false);
+        if (requestAbortRef.current === controller) {
+          requestAbortRef.current = null;
+          setLoading(false);
+        }
       }
     },
-    [loadTrackedSlips, marketMode, minHitRate, size, targetMarket],
+    [
+      gateModeOption,
+      includeAllTrackedLeagues,
+      loadTrackedSlips,
+      marketMode,
+      minHitRate,
+      onSwapPoolChange,
+      size,
+      targetMarket,
+      windowHours,
+    ],
   );
 
   useEffect(() => {
@@ -305,6 +794,58 @@ export function BetSlipView({
                 ))}
               </select>
 
+              <select
+                aria-label="Certainty gate mode"
+                value={gateModeOption}
+                onChange={(e) => {
+                  const next = e.target.value as GateModeOption;
+                  setGateModeOption(next);
+                  void generateSlip({ gateModeOption: next, bypassCache: true });
+                }}
+                className="h-10 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                {GATE_MODE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Fixture discovery window"
+                value={windowHours}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setWindowHours(next);
+                  void generateSlip({ windowHours: next, bypassCache: true });
+                }}
+                className="h-10 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-900 tabular-nums focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                {WINDOW_HOURS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                aria-pressed={includeAllTrackedLeagues}
+                onClick={() => {
+                  const next = !includeAllTrackedLeagues;
+                  setIncludeAllTrackedLeagues(next);
+                  void generateSlip({ includeAllTrackedLeagues: next, bypassCache: true });
+                }}
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  includeAllTrackedLeagues
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                All Leagues
+              </button>
+
               <button
                 type="button"
                 disabled={loading}
@@ -374,39 +915,111 @@ export function BetSlipView({
 
           {/* Summary Metrics */}
           {slip && (
-            <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 sm:grid-cols-4 dark:border-slate-800">
-              <div>
-                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  Qualified Legs
+            <div className="mt-4 space-y-3 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                <div>
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Qualified Legs
+                  </div>
+                  <div className="mt-0.5 font-mono text-lg font-bold text-slate-950 tabular-nums dark:text-white">
+                    {slip.qualifiedCount} / {slip.requestedSize}
+                  </div>
                 </div>
-                <div className="mt-0.5 font-mono text-lg font-bold text-slate-950 tabular-nums dark:text-white">
-                  {slip.qualifiedCount} / {slip.requestedSize}
+                <div>
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Coverage
+                  </div>
+                  <div
+                    className={`mt-0.5 font-mono text-lg font-bold tracking-tight ${
+                      slip.coverage_status === 'FULL'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : slip.coverage_status === 'PARTIAL'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-rose-700 dark:text-rose-400'
+                    }`}
+                  >
+                    {slip.coverage_status || (slip.qualifiedCount >= slip.requestedSize ? 'FULL' : slip.qualifiedCount > 0 ? 'PARTIAL' : 'EMPTY')}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Avg Empirical Hit
+                  </div>
+                  <div className="mt-0.5 font-mono text-lg font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
+                    {slip.averageLegHitRate}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Combined Prob.
+                  </div>
+                  <div className="mt-0.5 font-mono text-lg font-bold text-slate-950 tabular-nums dark:text-white">
+                    {slip.combinedEmpiricalProbability}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Fair Acca Odds
+                  </div>
+                  <div className="mt-0.5 font-mono text-lg font-bold text-slate-950 tabular-nums dark:text-white">
+                    {slip.combinedFairOdds > 0 ? slip.combinedFairOdds.toFixed(2) : '—'}
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  Avg Empirical Hit
+
+              {slip.diagnostics && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-100 pt-2.5 text-[11px] text-slate-600 tabular-nums dark:border-slate-800 dark:text-slate-400">
+                  <span>
+                    Discovered <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.diagnostics.discovered_total}</strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Eligible <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.diagnostics.upcoming_eligible}</strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Live/FT <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.diagnostics.excluded_live_or_ft}</strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Excluded by gate <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.diagnostics.excluded_by_gate}</strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Quarantined <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.diagnostics.quarantined}</strong>
+                  </span>
+                  {slip.diagnostics.excluded_by_window > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Outside window <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.diagnostics.excluded_by_window}</strong>
+                      </span>
+                    </>
+                  )}
+                  {slip.auto_widened && slip.requested_window_hours && slip.window_hours && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Window{' '}
+                        <strong className="font-mono text-sky-700 dark:text-sky-300">
+                          {slip.requested_window_hours}h → {slip.window_hours}h (auto)
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                  {slip.gate_mode_used && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Gate used <strong className="font-mono text-slate-900 dark:text-slate-200">{slip.gate_mode_used}</strong>
+                        {typeof slip.below_threshold_count === 'number' && slip.below_threshold_count > 0
+                          ? ` (${slip.below_threshold_count} below STRICT)`
+                          : ''}
+                      </span>
+                    </>
+                  )}
                 </div>
-                <div className="mt-0.5 font-mono text-lg font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
-                  {slip.averageLegHitRate}%
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  Combined Prob.
-                </div>
-                <div className="mt-0.5 font-mono text-lg font-bold text-slate-950 tabular-nums dark:text-white">
-                  {slip.combinedEmpiricalProbability}%
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  Fair Acca Odds
-                </div>
-                <div className="mt-0.5 font-mono text-lg font-bold text-slate-950 tabular-nums dark:text-white">
-                  {slip.combinedFairOdds > 0 ? slip.combinedFairOdds.toFixed(2) : '—'}
-                </div>
-              </div>
+              )}
             </div>
           )}
         </section>
@@ -417,14 +1030,70 @@ export function BetSlipView({
           </div>
         )}
 
-        {/* Honest Shortfall Banner */}
-        {slip?.shortfallNote && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/30 dark:text-amber-200">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-            <div className="space-y-0.5">
-              <div className="font-semibold">Honest Certainty Gate Notice</div>
-              <p className="leading-relaxed">{slip.shortfallNote}</p>
+        {/* Automatic Lookahead Widening Notice */}
+        {slip?.auto_widen_notice && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900 dark:border-sky-800/80 dark:bg-sky-950/30 dark:text-sky-200">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold">
+                Lookahead Window Automatically Widened
+                {slip.requested_window_hours && slip.window_hours
+                  ? ` (${slip.requested_window_hours}h → ${slip.window_hours}h)`
+                  : ''}
+              </div>
+              <p className="leading-relaxed">{slip.auto_widen_notice}</p>
             </div>
+          </div>
+        )}
+
+        {/* Honest Shortfall / Coverage Banner */}
+        {(slip?.shortfall_reason || slip?.shortfallNote) && (
+          <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/30 dark:text-amber-200">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  {slip.coverage_status === 'EMPTY'
+                    ? 'Empty Slate — No Qualifying Legs'
+                    : slip.coverage_status === 'PARTIAL'
+                      ? `Partial Slip (${slip.qualifiedCount}/${slip.requestedSize})`
+                      : 'Fallback Gate Notice'}
+                </div>
+                <p className="leading-relaxed">{slip.shortfall_reason || slip.shortfallNote}</p>
+              </div>
+            </div>
+            {slip.coverage_status !== 'FULL' && ((slip.window_hours ?? windowHours) < 168 || gateModeOption === 'strict_only') && (
+              <div className="flex items-center gap-2 shrink-0">
+                {(slip.window_hours ?? windowHours) < 168 && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => {
+                      const currentEff = slip.window_hours ?? windowHours;
+                      const widened = currentEff < 48 ? 48 : currentEff < 72 ? 72 : 168;
+                      setWindowHours(widened);
+                      void generateSlip({ windowHours: widened, bypassCache: true });
+                    }}
+                    className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap disabled:opacity-50 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                  >
+                    Widen to {(slip.window_hours ?? windowHours) < 48 ? '48h' : (slip.window_hours ?? windowHours) < 72 ? '72h' : '7d (168h)'}
+                  </button>
+                )}
+                {gateModeOption === 'strict_only' && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => {
+                      setGateModeOption('strict_fallback');
+                      void generateSlip({ gateModeOption: 'strict_fallback', bypassCache: true });
+                    }}
+                    className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap disabled:opacity-50 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
+                  >
+                    Allow RELAXED Fallback
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -451,6 +1120,36 @@ export function BetSlipView({
                 <span className="text-slate-500 tabular-nums dark:text-slate-400">
                   {slip.dailyWindow?.date || slip.targetDate} (CAT · Africa/Lusaka) · Scanned {slip.evaluatedCandidates} upcoming fixtures
                 </span>
+                <button
+                  type="button"
+                  disabled={bookingSaving}
+                  onClick={() => {
+                    void handleSaveBookingCode();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Hash className="h-3 w-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  {savedBookingCode
+                    ? `Code: ${savedBookingCode.code}`
+                    : bookingSaving
+                      ? 'Saving...'
+                      : 'Save Booking Code'}
+                </button>
+                <button
+                  type="button"
+                  disabled={universalSaving}
+                  onClick={() => {
+                    void handleSaveUniversalCode();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-sky-900 hover:bg-sky-100 whitespace-nowrap disabled:opacity-60 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200"
+                >
+                  <Globe className="h-3 w-3 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+                  {savedUniversalCode
+                    ? `Universal: ${savedUniversalCode.code}`
+                    : universalSaving
+                      ? 'Saving...'
+                      : 'Save Universal Code'}
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -519,7 +1218,74 @@ export function BetSlipView({
                       <div className="font-mono text-xs text-emerald-700 tabular-nums dark:text-emerald-400">
                         {leg.empiricalHitRate}% hit · Fair {leg.fairOdds.toFixed(2)} · Gate {leg.certaintyScore}/100
                       </div>
+                      {(leg.below_threshold || leg.gate_tier === 'RELAXED') && (
+                        <div
+                          title={leg.threshold_note || 'Qualified via RELAXED fallback gate (certainty >= 65 & weighted >= 6).'}
+                          className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400"
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          Below STRICT threshold
+                        </div>
+                      )}
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const legId = `${leg.homeTeam}-${leg.awayTeam}-${leg.market}-${leg.selection}`
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '-');
+                        const exists = activeStagedLegs.some((item) => item.id === legId);
+                        if (exists) {
+                          handleUpdateStaged(activeStagedLegs.filter((item) => item.id !== legId));
+                        } else {
+                          handleUpdateStaged([
+                            ...activeStagedLegs,
+                            {
+                              id: legId,
+                              homeTeam: leg.homeTeam,
+                              awayTeam: leg.awayTeam,
+                              competition: leg.competition,
+                              matchDateCat: leg.kickoffUtc || leg.kickoffCat || new Date().toISOString(),
+                              market: leg.market,
+                              selection: leg.selection,
+                              certaintyScore: leg.certaintyScore,
+                              odds: Number(Math.max(1.01, leg.fairOdds || 1.25).toFixed(4)),
+                              source: 'slip_builder',
+                            },
+                          ]);
+                        }
+                      }}
+                      className={`inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                        activeStagedLegs.some(
+                          (item) =>
+                            item.id ===
+                            `${leg.homeTeam}-${leg.awayTeam}-${leg.market}-${leg.selection}`
+                              .toLowerCase()
+                              .replace(/[^a-z0-9]+/g, '-')
+                        )
+                          ? 'border-emerald-600 bg-emerald-600 text-white'
+                          : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                      }`}
+                    >
+                      {activeStagedLegs.some(
+                        (item) =>
+                          item.id ===
+                          `${leg.homeTeam}-${leg.awayTeam}-${leg.market}-${leg.selection}`
+                            .toLowerCase()
+                            .replace(/[^a-z0-9]+/g, '-')
+                      ) ? (
+                        <>
+                          <Check className="h-3 w-3" aria-hidden="true" />
+                          In Slip
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="h-3 w-3" aria-hidden="true" />
+                          Add to Slip
+                        </>
+                      )}
+                    </button>
 
                     {onInspectMatch && (
                       <button
@@ -742,6 +1508,253 @@ export function BetSlipView({
               })}
             </div>
           )}
+        </section>
+
+        {/* Shareable & Universal Booking Code Lookup */}
+        <section className="rounded-xl border border-slate-200 bg-white/95 p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900/85">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+                Booking Code Lookup & Universal Resolver
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Load a standard slip code or resolve a universal canonical code to a bookmaker market format.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={bookingCodeInput}
+                onChange={(e) => setBookingCodeInput(e.target.value.toUpperCase())}
+                placeholder="e.g. 7K4MP9X"
+                maxLength={12}
+                className="w-32 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-semibold tracking-wider text-slate-900 uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+              <select
+                value={targetBookmaker}
+                onChange={(e) => setTargetBookmaker(e.target.value)}
+                aria-label="Target bookmaker"
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+              >
+                <option value="apex90">Apex 90</option>
+                <option value="sportybet">SportyBet (Map)</option>
+                <option value="betway">Betway (Map)</option>
+                <option value="1xbet">1xBet (Map)</option>
+              </select>
+              <button
+                type="button"
+                disabled={bookingLookupLoading}
+                onClick={() => {
+                  void handleLookupBookingCode();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+              >
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                Load Code
+              </button>
+              <button
+                type="button"
+                disabled={bookingLookupLoading}
+                onClick={() => {
+                  void handleResolveUniversalCode();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-60"
+              >
+                <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                Resolve Universal
+              </button>
+            </div>
+          </div>
+
+          {bookingMessage && (
+            <div className="mt-2.5 text-xs text-slate-700 dark:text-slate-300">
+              {bookingMessage}
+            </div>
+          )}
+
+          {loadedBookingSlip && (
+            <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono font-bold text-emerald-800 dark:text-emerald-300">
+                  {loadedBookingSlip.code} · {loadedBookingSlip.slipType}
+                </span>
+                <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                  {loadedBookingSlip.legs.length} leg(s) · Odds:{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    {loadedBookingSlip.combinedOdds.toFixed(2)}x
+                  </strong>
+                  {loadedBookingSlip.stakeAmount !== null ? ` · Stake: ${loadedBookingSlip.stakeAmount.toFixed(2)}` : ''}
+                  {` · Loaded ${loadedBookingSlip.accessCount}x`}
+                </span>
+              </div>
+              <div className="mt-2 space-y-1">
+                {loadedBookingSlip.legs.map((leg, i) => (
+                  <div
+                    key={`${leg.matchId}-${leg.marketId}-${i}`}
+                    className="flex items-center justify-between rounded bg-white/80 px-2.5 py-1.5 text-[11px] dark:bg-slate-900/70"
+                  >
+                    <span className="truncate text-slate-800 dark:text-slate-200">
+                      {leg.matchId} · <strong>{leg.outcomeId}</strong> ({leg.marketId})
+                    </span>
+                    <span className="ml-2 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                      @{Number(leg.odds).toFixed(2)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {loadedUniversalSlip && (
+            <div className="mt-3 rounded-lg border border-sky-200 bg-sky-50/50 p-3 dark:border-sky-900/60 dark:bg-sky-950/20">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono font-bold text-sky-900 dark:text-sky-300">
+                  {loadedUniversalSlip.code} → {loadedUniversalSlip.bookmaker.toUpperCase()} ({loadedUniversalSlip.slipType})
+                </span>
+                <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Baseline:{' '}
+                  <strong className="text-slate-900 dark:text-white">
+                    {loadedUniversalSlip.baselineOdds.toFixed(2)}x
+                  </strong>
+                  {loadedUniversalSlip.liveMappedOdds !== null
+                    ? ` · Mapped Open: ${loadedUniversalSlip.liveMappedOdds.toFixed(2)}x`
+                    : ' · Live Feed: N/A'}
+                  {` · Views: ${loadedUniversalSlip.accessCount}`}
+                </span>
+              </div>
+              <div className="mt-2 space-y-1">
+                {loadedUniversalSlip.legs.map((entry, i) => (
+                  <div
+                    key={`${entry.canonical.homeTeam}-${entry.canonical.awayTeam}-${i}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded bg-white/80 px-2.5 py-1.5 text-[11px] dark:bg-slate-900/70"
+                  >
+                    <span className="text-slate-800 dark:text-slate-200">
+                      <strong>{entry.canonical.homeTeam} vs {entry.canonical.awayTeam}</strong> ·{' '}
+                      {entry.canonical.marketKey}/{entry.canonical.selectionKey}
+                      {entry.mapped.nativeMarketId ? (
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          → {entry.mapped.nativeMarketId}:{entry.mapped.nativeOutcomeId}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="flex items-center gap-2 font-mono font-semibold">
+                      <span className="text-slate-700 dark:text-slate-300">
+                        @{Number(entry.mapped.liveOdds ?? entry.canonical.referenceOdds).toFixed(2)}
+                      </span>
+                      <span
+                        className={
+                          entry.mapped.status === 'OPEN'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }
+                      >
+                        {entry.mapped.status}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* One-Click Native Bookmaker Share Code Export & Import */}
+          <div className="mt-4 border-t border-slate-200 pt-3.5 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-white">
+                  Native Bookmaker Share Codes
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Export mapped market payloads in one click, or link/import a SportyBet, Betway, or 1xBet share code.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['sportybet', 'betway', '1xbet'] as const).map((bm) => (
+                  <button
+                    key={bm}
+                    type="button"
+                    disabled={nativeBusy}
+                    onClick={() => void handleExportNativeCode(bm)}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <Download className="h-3 w-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    Export {bm === 'sportybet' ? 'SportyBet' : bm === 'betway' ? 'Betway' : '1xBet'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <select
+                value={nativeBookmaker}
+                onChange={(e) => setNativeBookmaker(e.target.value as 'sportybet' | 'betway' | '1xbet')}
+                aria-label="Native bookmaker"
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+              >
+                <option value="sportybet">SportyBet</option>
+                <option value="betway">Betway</option>
+                <option value="1xbet">1xBet</option>
+              </select>
+              <input
+                type="text"
+                value={nativeCodeInput}
+                onChange={(e) => setNativeCodeInput(e.target.value.toUpperCase())}
+                placeholder="Native share code (e.g. SB92KX)"
+                maxLength={40}
+                className="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-semibold tracking-wider text-slate-900 uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+              <button
+                type="button"
+                disabled={nativeBusy || !nativeCodeInput.trim()}
+                onClick={() => void handleImportNativeCode()}
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap disabled:opacity-60 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Import / Link
+              </button>
+            </div>
+
+            {nativeResult && (
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-slate-700 dark:text-slate-300">
+                  <strong className="uppercase">{nativeResult.bookmakerId}</strong>
+                  {' · '}
+                  {nativeResult.nativeCode ? (
+                    <span className="font-mono font-semibold text-slate-950 dark:text-white">
+                      {nativeResult.nativeCode}
+                    </span>
+                  ) : (
+                    <span>Mapped bundle (no partner API key)</span>
+                  )}
+                  {' · '}
+                  Universal <span className="font-mono font-semibold">{nativeResult.universalCode}</span>
+                  {' · '}
+                  {nativeResult.legsCount} leg(s) · {nativeResult.baselineOdds.toFixed(2)}x
+                </div>
+                {nativeResult.shareText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyTextWithFallback(nativeResult.shareText || '').then((ok) => {
+                        if (ok) {
+                          setNativeCopied(true);
+                          window.setTimeout(() => setNativeCopied(false), 2000);
+                        }
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    {nativeCopied ? (
+                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    {nativeCopied ? 'Copied!' : 'Copy Payload'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </section>
       </div>
     </div>

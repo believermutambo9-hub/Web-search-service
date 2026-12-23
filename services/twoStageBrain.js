@@ -47,15 +47,21 @@ import {
   isSuspiciousAliasCandidate,
   resolveCanonicalTeamName,
 } from '../utils/teamAliases.js';
+import { evaluateDataStatus } from './crestResolver.js';
 import {
   buildHistoricalContext,
   checkHistoricalDatabaseHealth,
   clearProviderCooldown,
+  getMarketOddsSnapshots,
+  getTeamCrest,
   getTeamHistoricalMatches,
+  getTeamPropHistoricalBaselines,
   ingestHistoricalMatches,
   isProviderCoolingDown,
   recordProviderCooldown,
 } from './memoryService.js';
+import { buildCanonicalMatchContext } from './matchContext.js';
+import { resolveStageConflicts } from './resolveStageConflicts.js';
 import { paceProviderCall } from './providerPacer.js';
 import {
   checkWebNewsProvidersHealth,
@@ -85,6 +91,8 @@ const DEFAULT_NEWS_TIMEOUT_MS = 8000;
 const DEFAULT_NEWS_RETRY_BACKOFF_MS = 1500;
 const DEFAULT_AI_TIMEOUT_MS = 22000;
 const MIN_HISTORICAL_MATCHES_PER_TEAM = 8;
+const PRIMARY_AI_MODEL = process.env.APEX_AI_MODEL?.trim() || 'gemini-helium';
+const FALLBACK_AI_MODEL = 'gemini-3.5-flash-lite';
 
 let cachedStage1AiClient = null;
 
@@ -288,7 +296,7 @@ async function runAiBrainSynthesis({
       status: 'missing',
       symbol: '✗',
       ok: false,
-      provider: 'gemini-4-hydrogen',
+      provider: PRIMARY_AI_MODEL,
       latencyMs: Date.now() - startedAt,
       detail: 'GEMINI_API_KEY not configured on server',
       synthesized: null,
@@ -335,7 +343,7 @@ async function runAiBrainSynthesis({
         },
       },
     };
-    if (modelName === 'gemini-4-hydrogen') {
+    if (modelName === 'gemini-helium' || modelName === 'gemini-4-hydrogen') {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     }
 
@@ -356,89 +364,102 @@ async function runAiBrainSynthesis({
     return res;
   };
 
-  let activeModel = 'gemini-4-hydrogen';
-  try {
-    let res;
-    const primaryCoolingDown = isProviderCoolingDown('gemini-4-hydrogen');
-    const fallbackCoolingDown = isProviderCoolingDown('gemini-3.5-flash-lite');
+  const candidateModels = [...new Set([PRIMARY_AI_MODEL, FALLBACK_AI_MODEL, 'gemini-4-hydrogen'])];
+  const healthyModels = candidateModels.filter((m) => !isProviderCoolingDown(m));
+  const orderedModels = healthyModels.length > 0 ? healthyModels : candidateModels;
 
-    if (primaryCoolingDown && !fallbackCoolingDown) {
-      activeModel = 'gemini-3.5-flash-lite';
-      await paceProviderCall(`ai:${activeModel}`, 200);
-      res = await invokeModel('gemini-3.5-flash-lite', Math.max(9000, timeoutMs));
-    } else {
-      try {
-        const primaryBudget = Math.min(timeoutMs, Math.max(10000, Math.round(timeoutMs * 0.58)));
-        await paceProviderCall('ai:gemini-4-hydrogen', 200);
-        res = await invokeModel('gemini-4-hydrogen', primaryBudget);
-      } catch (primaryErr) {
-        const status =
-          primaryErr && typeof primaryErr === 'object'
-            ? primaryErr.status ?? primaryErr.httpStatus ?? null
-            : null;
-        const msg = String(primaryErr?.message || '');
-        const isQuotaOrBlock =
-          status === 429 ||
-          status === 403 ||
-          status === 432 ||
-          /resource_exhausted|quota|rate limit/i.test(msg);
-        if (isQuotaOrBlock) {
-          recordProviderCooldown('gemini-4-hydrogen', { httpStatus: status, reason: msg });
-        }
+  // Build resilient attempt plan: try primary -> fallback -> 1 quick retry on fast models for transient 503 spikes
+  const attemptPlan = [
+    ...orderedModels.map((model, idx) => ({
+      model,
+      delayMs: 0,
+      budgetMs: Math.min(timeoutMs, idx === 0 ? 8500 : model === 'gemini-4-hydrogen' ? 9500 : 7500),
+    })),
+    {
+      model: orderedModels[0] === FALLBACK_AI_MODEL ? PRIMARY_AI_MODEL : FALLBACK_AI_MODEL,
+      delayMs: 650,
+      budgetMs: 8500,
+    },
+  ];
 
-        const shouldFallback =
-          Boolean(primaryErr?.isTimeout) ||
-          status === 429 ||
-          status === 503 ||
-          status === 504 ||
-          /resource_exhausted|timeout|unavailable|high demand|overloaded|rate limit/i.test(msg);
-        if (!shouldFallback) {
-          throw primaryErr;
-        }
-        activeModel = 'gemini-3.5-flash-lite';
-        const remainingBudget = Math.max(9000, timeoutMs - (Date.now() - startedAt));
-        await paceProviderCall(`ai:${activeModel}`, 200);
-        res = await invokeModel('gemini-3.5-flash-lite', remainingBudget);
+  let activeModel = orderedModels[0] || PRIMARY_AI_MODEL;
+  let lastError = null;
+  let lastIsTimeout = false;
+
+  for (const step of attemptPlan) {
+    const elapsed = Date.now() - startedAt;
+    const remainingTotal = Math.max(0, timeoutMs - elapsed);
+    if (remainingTotal < 1800) break;
+
+    if (step.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(step.delayMs, remainingTotal - 1000)));
+    }
+
+    activeModel = step.model;
+    const perCallBudget = Math.max(2500, Math.min(step.budgetMs, timeoutMs - (Date.now() - startedAt)));
+    try {
+      await paceProviderCall(`ai:${activeModel}`, 120);
+      const res = await invokeModel(activeModel, perCallBudget);
+      clearProviderCooldown(activeModel);
+      const rawJson = (res.text ?? '{}')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      const parsed = JSON.parse(rawJson || '{}');
+      return {
+        status: 'ok',
+        symbol: '✓',
+        ok: true,
+        provider: activeModel,
+        cacheHit: false,
+        latencyMs: Date.now() - startedAt,
+        detail: `Reconciled Historical + Football API + Web News into structured matchScript (${activeModel})`,
+        synthesized: {
+          tempoProfile: VALID_TEMPO_PROFILES.has(parsed.tempoProfile)
+            ? parsed.tempoProfile
+            : baselineScript.tempoProfile,
+          summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : null,
+          keyDrivers: Array.isArray(parsed.keyDrivers) ? parsed.keyDrivers.map(String).filter(Boolean).slice(0, 4) : [],
+          riskFlags: Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map(String).filter(Boolean).slice(0, 4) : [],
+        },
+      };
+    } catch (err) {
+      lastError = err;
+      const errStatus = err && typeof err === 'object' ? err.status ?? err.httpStatus ?? null : null;
+      const errMsg = err instanceof Error ? err.message : 'AI Brain synthesis failed';
+      lastIsTimeout = Boolean(err?.isTimeout) || /timeout|timed out/i.test(errMsg);
+
+      // Cooldown only on quota/auth blocks, never on brief 503 high-demand spikes
+      if (errStatus === 429 || errStatus === 403 || errStatus === 432 || /resource_exhausted|quota/i.test(errMsg)) {
+        recordProviderCooldown(activeModel, { httpStatus: errStatus, reason: errMsg });
+      }
+
+      const retryable =
+        lastIsTimeout ||
+        errStatus === 404 ||
+        errStatus === 429 ||
+        errStatus === 500 ||
+        errStatus === 503 ||
+        errStatus === 504 ||
+        /resource_exhausted|timeout|unavailable|high demand|overloaded|rate limit|not found|json/i.test(errMsg);
+      if (!retryable) {
+        break;
       }
     }
-
-    clearProviderCooldown(activeModel);
-    const parsed = JSON.parse((res.text ?? '{}').trim());
-    return {
-      status: 'ok',
-      symbol: '✓',
-      ok: true,
-      provider: activeModel,
-      cacheHit: false,
-      latencyMs: Date.now() - startedAt,
-      detail: `Reconciled Historical + Football API + Web News into structured matchScript (${activeModel})`,
-      synthesized: {
-        tempoProfile: VALID_TEMPO_PROFILES.has(parsed.tempoProfile)
-          ? parsed.tempoProfile
-          : baselineScript.tempoProfile,
-        summary: typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : null,
-        keyDrivers: Array.isArray(parsed.keyDrivers) ? parsed.keyDrivers.map(String).filter(Boolean).slice(0, 4) : [],
-        riskFlags: Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map(String).filter(Boolean).slice(0, 4) : [],
-      },
-    };
-  } catch (err) {
-    const errStatus = err && typeof err === 'object' ? err.status ?? err.httpStatus ?? null : null;
-    const errMsg = err instanceof Error ? err.message : 'AI Brain synthesis failed';
-    if (errStatus === 429 || errStatus === 403 || errStatus === 432 || /resource_exhausted|quota|rate limit/i.test(errMsg)) {
-      recordProviderCooldown(activeModel, { httpStatus: errStatus, reason: errMsg });
-    }
-    const isTimeout = Boolean(err?.isTimeout) || /timeout|timed out/i.test(String(err?.message || ''));
-    return {
-      status: isTimeout ? 'timeout' : 'failed',
-      symbol: isTimeout ? '⏳' : '✗',
-      ok: false,
-      provider: activeModel,
-      cacheHit: false,
-      latencyMs: Date.now() - startedAt,
-      detail: errMsg.slice(0, 140),
-      synthesized: null,
-    };
   }
+
+  const finalErrMsg = lastError instanceof Error ? lastError.message : 'AI Brain synthesis failed';
+  return {
+    status: lastIsTimeout ? 'timeout' : 'failed',
+    symbol: lastIsTimeout ? '⏳' : '✗',
+    ok: false,
+    provider: activeModel,
+    cacheHit: false,
+    latencyMs: Date.now() - startedAt,
+    detail: finalErrMsg.slice(0, 140),
+    synthesized: null,
+  };
 }
 
 function formatHistoricalMatchesPayload(teamName, matches = []) {
@@ -614,7 +635,7 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
 
   // Run Check 3 (Football API) and Check 2 (Deep Web News Search) via Promise.all hard gate
   const compPhrase = leagueHint ? ` ${leagueHint}` : '';
-  const newsQuery = `${homeTeam} vs ${awayTeam}${compPhrase} ${targetYear} form head to head injuries suspensions predicted lineups manager quotes`;
+  const newsQuery = `${homeTeam} vs ${awayTeam}${compPhrase} ${targetYear} preview team news`;
 
   const apiPromise = options?.skipFootballApi
     ? Promise.resolve({
@@ -963,7 +984,7 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
       status: 'blocked',
       symbol: '⏸️',
       ok: false,
-      provider: 'gemini-4-hydrogen',
+      provider: PRIMARY_AI_MODEL,
       latencyMs: 0,
       summary: null,
       reason: 'waiting for failed checks above',
@@ -974,7 +995,7 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
       status: 'failed',
       symbol: '❌',
       ok: false,
-      provider: 'gemini-4-hydrogen',
+      provider: PRIMARY_AI_MODEL,
       latencyMs: 0,
       summary: null,
       reason: 'AI synthesis skipped',
@@ -1004,7 +1025,7 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
       status: aiRes.ok ? 'ok' : aiRes.status || 'failed',
       symbol: aiRes.ok ? '✅' : '❌',
       ok: Boolean(aiRes.ok),
-      provider: aiRes.provider || 'gemini-4-hydrogen',
+      provider: aiRes.provider || PRIMARY_AI_MODEL,
       cacheHit: Boolean(aiRes.cacheHit),
       cached: Boolean(aiRes.cacheHit),
       latencyMs: aiRes.latencyMs || 0,
@@ -1132,12 +1153,65 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
     `${verdict.homeTeam} vs ${verdict.awayTeam} | SQLite H=${hHist.length} A=${aHist.length} H2H=${deepResearchLog.sqliteCounts.h2hGames} | Web=${newsSources.length} (${webNewsCheck.provider}) | API=${deepResearchLog.footballApi.status}`,
   );
 
+  const dataSource = matchCtx?.data_source || matchCtx?.provider || (hHist.length > 0 || aHist.length > 0 ? 'sqlite' : 'none');
+  const fetchedAt = matchCtx?.fetched_at || checkStatus.checkedAtUtc || new Date().toISOString();
+  const homeCrestObj = getTeamCrest({
+    teamId: matchCtx?.homeTeamId ?? null,
+    teamName: verdict.homeTeam,
+    provider: dataSource,
+  });
+  const awayCrestObj = getTeamCrest({
+    teamId: matchCtx?.awayTeamId ?? null,
+    teamName: verdict.awayTeam,
+    provider: dataSource,
+  });
+  const hasRealMatchData = Boolean(
+    matchCtx || hHist.length > 0 || aHist.length > 0 || newsSources.length > 0,
+  );
+  const dataStatus = evaluateDataStatus({
+    hasData: hasRealMatchData,
+    dataSource,
+    fetchedAt,
+  });
+
+  const fixtureKeyForProps = String(
+    matchCtx?.matchId || matchCtx?.fixtureId || `${targetDateIso}__${verdict.homeTeam}__vs__${verdict.awayTeam}`,
+  );
+  const teamPropBaselines = getTeamPropHistoricalBaselines({
+    homeTeam: verdict.homeTeam,
+    awayTeam: verdict.awayTeam,
+    limit: 25,
+  });
+  const storedTeamPropSnapshots = getMarketOddsSnapshots({
+    fixtureId: fixtureKeyForProps,
+    group: 'TEAMS_PROPS',
+  });
+  const enrichedMatchContext = buildCanonicalMatchContext({
+    fixtureId: fixtureKeyForProps,
+    baseContext: mergedContext,
+    historicalBaselines: teamPropBaselines,
+    oddsSnapshots: storedTeamPropSnapshots,
+    fetchedAtCat: formatZambiaDateTimeCAT(fetchedAt),
+  });
+  const stageConflicts = resolveStageConflicts({
+    matchContext: enrichedMatchContext,
+    dataStatus,
+    isCompleteCheck,
+  });
+
   return {
     ok: true,
     rawHomeTeam: rawHomeTeam || homeTeam,
     rawAwayTeam: rawAwayTeam || awayTeam,
     homeTeam: verdict.homeTeam,
     awayTeam: verdict.awayTeam,
+    homeTeamId: matchCtx?.homeTeamId ?? homeCrestObj?.team_id ?? null,
+    awayTeamId: matchCtx?.awayTeamId ?? awayCrestObj?.team_id ?? null,
+    homeCrestUrl: matchCtx?.homeCrestUrl || homeCrestObj?.crest_url || null,
+    awayCrestUrl: matchCtx?.awayCrestUrl || awayCrestObj?.crest_url || null,
+    data_source: dataSource,
+    fetched_at: fetchedAt,
+    dataStatus,
     competition: verdict.competition || competition || 'Global Football',
     kickoffUtc: matchCtx?.kickoffUtc || kickoffUtc || null,
     kickoffCat: (matchCtx?.kickoffUtc || kickoffUtc)
@@ -1211,7 +1285,8 @@ export async function stage1SynthesizeMatch(fixture, options = {}) {
       riskSignals: newsRisk,
       detail: webNewsCheck.detail,
     },
-    matchContext: mergedContext,
+    matchContext: enrichedMatchContext,
+    stageConflicts,
     sources: [...(matchCtx?.sources || []), ...newsSources],
     latencyMs: Date.now() - startedAt,
   };
@@ -1381,6 +1456,10 @@ export async function runTwoStageAnalysis(fixtureOrQuery, options = {}) {
     return {
       ok: false,
       predictable: false,
+      verdictAction: 'PASS',
+      dataStatus: 'NO_DATA',
+      data_source: 'none',
+      fetched_at: null,
       brand: APEX90_BRAND.name,
       timezone: TIMEZONE,
       locale: DEFAULT_LOCALE,
@@ -1402,21 +1481,27 @@ export async function runTwoStageAnalysis(fixtureOrQuery, options = {}) {
 
   const stage2 = stage2RankMarkets(stage1, ALL_MARKETS, { ...options, lockedMarket });
   const formattedSummary = formatCompletedPipelineSummary(stage1, stage2, stage1.language);
-  const isComplete = Boolean(stage1.checkStatus.isCompleteCheck);
+  const stage1DataStatus = stage1.dataStatus || 'UNVERIFIED';
+  const isSourceVerified = stage1DataStatus === 'OK';
+  const isComplete = Boolean(stage1.checkStatus.isCompleteCheck && isSourceVerified);
   const singleOutcome = isComplete ? (stage2.selectedOutcome || stage2.singleOutcome || null) : null;
   const predictable = Boolean(
     isComplete && stage2.verdictStatus === 'FINALIZED_PREDICTABLE' && singleOutcome,
   );
+  const verdictAction = predictable ? 'PICK' : 'PASS';
 
   const deepResearchLog = stage1.deepResearchLog
     ? {
         ...stage1.deepResearchLog,
-        blockReason: !isComplete
-          ? stage1.deepResearchLog.blockReason ||
-            `Incomplete 4-Check Verification Gate (${stage1.checkStatus.missingSources.join(', ')})`
-          : !predictable
-            ? stage2.skipReason || 'Calibrated certainty below 76% Apex 90 threshold'
-            : null,
+        dataStatus: stage1DataStatus,
+        blockReason: !isSourceVerified
+          ? `Source data status is ${stage1DataStatus} — Stage 4 enforces PASS.`
+          : !stage1.checkStatus.isCompleteCheck
+            ? stage1.deepResearchLog.blockReason ||
+              `Incomplete 4-Check Verification Gate (${stage1.checkStatus.missingSources.join(', ')})`
+            : !predictable
+              ? stage2.skipReason || 'Calibrated certainty below 76% Apex 90 threshold'
+              : null,
       }
     : null;
 
@@ -1428,13 +1513,17 @@ export async function runTwoStageAnalysis(fixtureOrQuery, options = {}) {
   } else {
     logger.info(
       `Two-Stage Pipeline gated prediction for ${stage1.homeTeam} vs ${stage1.awayTeam}`,
-      `Incomplete checks: ${stage1.checkStatus.missingSources.join(', ')}`,
+      `Status=${stage1DataStatus} · Incomplete checks: ${stage1.checkStatus.missingSources.join(', ')}`,
     );
   }
 
   return {
     ok: true,
     predictable,
+    verdictAction,
+    dataStatus: stage1DataStatus,
+    data_source: stage1.data_source || 'none',
+    fetched_at: stage1.fetched_at || null,
     brand: APEX90_BRAND.name,
     tagline: APEX90_BRAND.tagline,
     timezone: TIMEZONE,
@@ -1446,12 +1535,26 @@ export async function runTwoStageAnalysis(fixtureOrQuery, options = {}) {
     rawAwayTeam: stage1.rawAwayTeam || stage1.awayTeam,
     homeTeam: stage1.homeTeam,
     awayTeam: stage1.awayTeam,
+    homeTeamId: stage1.homeTeamId ?? null,
+    awayTeamId: stage1.awayTeamId ?? null,
+    homeCrestUrl: stage1.homeCrestUrl ?? null,
+    awayCrestUrl: stage1.awayCrestUrl ?? null,
+    crest_url: {
+      home: stage1.homeCrestUrl ?? null,
+      away: stage1.awayCrestUrl ?? null,
+    },
     competition: stage1.competition,
     kickoffCat: stage1.kickoffCat,
     language: stage1.language,
     isCompleteCheck: isComplete,
     completenessPct: stage1.checkStatus.completenessPct,
-    verdictBadge: isComplete ? stage2.verdictBadge : '⛔ PREDICTION BLOCKED',
+    verdictBadge: isComplete
+      ? stage2.verdictBadge
+      : stage1DataStatus === 'NO_DATA'
+        ? '⛔ PASS (NO_DATA)'
+        : stage1DataStatus === 'UNVERIFIED'
+          ? '⛔ PASS (UNVERIFIED)'
+          : '⛔ PREDICTION BLOCKED',
     selectedOutcome: singleOutcome,
     singleOutcome,
     easiestOutcome: singleOutcome,
@@ -1482,7 +1585,7 @@ async function checkAiReasoningHealth({ probe = true, timeoutMs = 15000 } = {}) 
       ok: false,
       status: 'missing',
       symbol: '❌',
-      provider: 'gemini-4-hydrogen',
+      provider: PRIMARY_AI_MODEL,
       configured: false,
       latencyMs: Date.now() - startedAt,
       reason: 'Missing GEMINI_API_KEY',
@@ -1494,10 +1597,10 @@ async function checkAiReasoningHealth({ probe = true, timeoutMs = 15000 } = {}) 
       ok: true,
       status: 'configured',
       symbol: '✅',
-      provider: 'gemini-4-hydrogen',
+      provider: PRIMARY_AI_MODEL,
       configured: true,
       latencyMs: Date.now() - startedAt,
-      reason: 'GEMINI_API_KEY configured (model: gemini-4-hydrogen)',
+      reason: `GEMINI_API_KEY configured (model: ${PRIMARY_AI_MODEL})`,
     };
   }
 
@@ -1507,7 +1610,7 @@ async function checkAiReasoningHealth({ probe = true, timeoutMs = 15000 } = {}) 
     const config = {
       systemInstruction: 'Reply with OK only.',
     };
-    if (modelName === 'gemini-4-hydrogen') {
+    if (modelName === 'gemini-helium' || modelName === 'gemini-4-hydrogen') {
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
     }
     const res = await Promise.race([
@@ -1526,50 +1629,51 @@ async function checkAiReasoningHealth({ probe = true, timeoutMs = 15000 } = {}) 
     return res;
   };
 
-  let activeModel = 'gemini-4-hydrogen';
-  try {
+  const modelsToProbe = [...new Set([PRIMARY_AI_MODEL, FALLBACK_AI_MODEL])];
+  let activeModel = PRIMARY_AI_MODEL;
+  let lastErr = null;
+  for (const candidate of modelsToProbe) {
+    activeModel = candidate;
     try {
-      await probeModel('gemini-4-hydrogen', Math.min(timeoutMs, 9000));
-    } catch (primaryErr) {
-      const status = primaryErr && typeof primaryErr === 'object' ? primaryErr.status : null;
+      const remaining = Math.max(2500, timeoutMs - (Date.now() - startedAt));
+      await probeModel(candidate, Math.min(remaining, 4000));
+      const totalMs = Date.now() - startedAt;
+      return {
+        ok: true,
+        status: 'ok',
+        symbol: '✅',
+        provider: candidate,
+        configured: true,
+        latencyMs: totalMs,
+        reason: `${candidate} live (${totalMs}ms)`,
+      };
+    } catch (err) {
+      lastErr = err;
+      const status = err && typeof err === 'object' ? err.status : null;
       const shouldFallback =
-        Boolean(primaryErr?.isTimeout) ||
+        Boolean(err?.isTimeout) ||
+        status === 404 ||
         status === 429 ||
+        status === 500 ||
         status === 503 ||
         status === 504 ||
-        /timeout|unavailable|high demand|overloaded|rate limit/i.test(
-          String(primaryErr?.message || ''),
+        /timeout|unavailable|high demand|overloaded|rate limit|not found/i.test(
+          String(err?.message || ''),
         );
-      if (!shouldFallback) {
-        throw primaryErr;
-      }
-      activeModel = 'gemini-3.5-flash-lite';
-      const remainingMs = Math.max(4500, timeoutMs - (Date.now() - startedAt));
-      await probeModel('gemini-3.5-flash-lite', remainingMs);
+      if (!shouldFallback) break;
     }
-
-    const totalMs = Date.now() - startedAt;
-    return {
-      ok: true,
-      status: 'ok',
-      symbol: '✅',
-      provider: activeModel,
-      configured: true,
-      latencyMs: totalMs,
-      reason: `${activeModel} live (${totalMs}ms)`,
-    };
-  } catch (err) {
-    const isTimeout = Boolean(err?.isTimeout) || /timeout|timed out/i.test(String(err?.message || ''));
-    return {
-      ok: false,
-      status: isTimeout ? 'timeout' : 'failed',
-      symbol: '❌',
-      provider: activeModel,
-      configured: true,
-      latencyMs: Date.now() - startedAt,
-      reason: err instanceof Error ? err.message.slice(0, 140) : 'Gemini health probe failed',
-    };
   }
+
+  const isTimeout = Boolean(lastErr?.isTimeout) || /timeout|timed out/i.test(String(lastErr?.message || ''));
+  return {
+    ok: false,
+    status: isTimeout ? 'timeout' : 'failed',
+    symbol: '❌',
+    provider: activeModel,
+    configured: true,
+    latencyMs: Date.now() - startedAt,
+    reason: lastErr instanceof Error ? lastErr.message.slice(0, 140) : 'Gemini health probe failed',
+  };
 }
 
 /**

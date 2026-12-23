@@ -1,4 +1,4 @@
-const SW_VERSION = 'apex90-v4';
+const SW_VERSION = 'apex90-v7';
 const SHELL_CACHE = `${SW_VERSION}-shell`;
 const API_CACHE = `${SW_VERSION}-api`;
 const FONT_CACHE = `${SW_VERSION}-fonts`;
@@ -45,7 +45,12 @@ function isLivePredictionOrMutationPath(pathname) {
     pathname.startsWith('/api/export-verified') ||
     pathname.startsWith('/api/archive/settle') ||
     pathname.startsWith('/api/archive/import-history') ||
-    pathname.startsWith('/api/brain/dispatch')
+    pathname.startsWith('/api/brain/dispatch') ||
+    pathname.startsWith('/api/production-engine') ||
+    pathname.startsWith('/api/fixtures/') ||
+    pathname.startsWith('/api/global-archive') ||
+    pathname.startsWith('/api/booking-codes') ||
+    pathname.startsWith('/api/v1/slips')
   );
 }
 

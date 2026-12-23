@@ -33,6 +33,7 @@ import {
   toIsoDate,
   upsertLiveMatchState,
   upsertMatchRecord,
+  upsertTeamCrest,
 } from './memoryService.js';
 import { getResultResolverStats } from './resultResolver.js';
 import {
@@ -325,8 +326,26 @@ function normalizeApiFootballFixture(f, stats = null) {
     resolvedStats.cards = parsedEv.cardsFromEvents;
   }
 
+  const fetchedAt = new Date().toISOString();
+  const homeCrestRec = upsertTeamCrest({
+    teamId: f?.teams?.home?.id ?? null,
+    teamName: homeTeam,
+    provider: 'api-football',
+    apiCrestUrl: f?.teams?.home?.logo || null,
+    fetchedAt,
+  });
+  const awayCrestRec = upsertTeamCrest({
+    teamId: f?.teams?.away?.id ?? null,
+    teamName: awayTeam,
+    provider: 'api-football',
+    apiCrestUrl: f?.teams?.away?.logo || null,
+    fetchedAt,
+  });
+
   return {
     provider: 'api-football',
+    data_source: 'api-football',
+    fetched_at: fetchedAt,
     providerFixtureId: f?.fixture?.id ?? null,
     matchId,
     date: dateIso,
@@ -335,6 +354,10 @@ function normalizeApiFootballFixture(f, stats = null) {
     country: String(f?.league?.country || '').trim(),
     homeTeam,
     awayTeam,
+    homeTeamId: f?.teams?.home?.id ?? null,
+    awayTeamId: f?.teams?.away?.id ?? null,
+    homeCrestUrl: homeCrestRec?.crest_url ?? null,
+    awayCrestUrl: awayCrestRec?.crest_url ?? null,
     status,
     elapsedMinute,
     homeScore,
@@ -493,8 +516,26 @@ function normalizeFootballDataMatch(m) {
     }
   }
 
+  const fetchedAt = new Date().toISOString();
+  const homeCrestRec = upsertTeamCrest({
+    teamId: m?.homeTeam?.id ?? null,
+    teamName: m?.homeTeam?.name || homeTeam,
+    provider: 'football-data.org',
+    apiCrestUrl: m?.homeTeam?.crest || null,
+    fetchedAt,
+  });
+  const awayCrestRec = upsertTeamCrest({
+    teamId: m?.awayTeam?.id ?? null,
+    teamName: m?.awayTeam?.name || awayTeam,
+    provider: 'football-data.org',
+    apiCrestUrl: m?.awayTeam?.crest || null,
+    fetchedAt,
+  });
+
   return {
     provider: 'football-data.org',
+    data_source: 'football-data.org',
+    fetched_at: fetchedAt,
     providerFixtureId: m?.id ?? null,
     matchId,
     date: dateIso,
@@ -503,6 +544,10 @@ function normalizeFootballDataMatch(m) {
     country: String(m?.area?.name || '').trim(),
     homeTeam,
     awayTeam,
+    homeTeamId: m?.homeTeam?.id ?? null,
+    awayTeamId: m?.awayTeam?.id ?? null,
+    homeCrestUrl: homeCrestRec?.crest_url ?? null,
+    awayCrestUrl: awayCrestRec?.crest_url ?? null,
     status,
     elapsedMinute,
     homeScore,
@@ -652,6 +697,12 @@ function persistTrackedMatch(snapshot) {
     events: snapshot.events || [],
     kickoff_utc: snapshot.kickoffUtc || null,
     resolution_provider: snapshot.provider || null,
+    home_team_id: snapshot.homeTeamId ?? null,
+    away_team_id: snapshot.awayTeamId ?? null,
+    home_crest_url: snapshot.homeCrestUrl ?? null,
+    away_crest_url: snapshot.awayCrestUrl ?? null,
+    data_source: snapshot.data_source || snapshot.provider || '',
+    fetched_at: snapshot.fetched_at || nowIso,
     last_updated: nowIso,
   });
 
@@ -687,6 +738,12 @@ function persistTrackedMatch(snapshot) {
     is_final_locked: isTerminalFinished ? 1 : 0,
     final_status: isTerminalFinished ? snapshot.status : '',
     verification_source: isTerminalFinished ? `live-tracker:${snapshot.provider || 'sports-api'}` : '',
+    home_team_id: snapshot.homeTeamId ?? null,
+    away_team_id: snapshot.awayTeamId ?? null,
+    home_crest_url: snapshot.homeCrestUrl ?? null,
+    away_crest_url: snapshot.awayCrestUrl ?? null,
+    data_source: snapshot.data_source || snapshot.provider || '',
+    fetched_at: snapshot.fetched_at || nowIso,
     isAuthoritativeApi: isTerminalFinished,
   });
 

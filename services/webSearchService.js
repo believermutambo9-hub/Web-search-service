@@ -96,7 +96,24 @@ export const FOOTBALL_HIGH_SIGNAL_DOMAINS = [
   'oddspedia.com',
   'oddsportal.com',
   'soccerway.com',
+  'understat.com',
+  'fotmob.com',
+  'bbc.co.uk',
+  'bbc.com',
+  'skysports.com',
+  'theguardian.com',
+  'theathletic.com',
   'espn.com',
+  'goal.com',
+  'reuters.com',
+  'apnews.com',
+  'onefootball.com',
+  '90min.com',
+  'uefa.com',
+  'fifa.com',
+  'premierleague.com',
+  'sportsgambler.com',
+  'rotowire.com',
 ];
 
 const FOOTBALL_FOCUS_SET = new Set([
@@ -107,17 +124,21 @@ const FOOTBALL_FOCUS_SET = new Set([
   'odds_markets',
   'stats',
   'live_scores',
+  'referee',
+  'weather',
+  'corners_cards',
+  'h2h',
 ]);
 
 const STRONG_FOOTBALL_KEYWORDS_REGEX =
-  /\b(football|soccer|premier league|la liga|serie a|bundesliga|ligue 1|champions league|europa league|conference league|afcon|caf champions|k league|mls|brasileirao|copa libertadores|fifa|uefa|epl|efl|fa cup|carabao cup|copa del rey|dfb pokal|fixture|fixtures|lineup|lineups|starting xi|injured players|suspension|suspended|xg|expected goals|h2h|head to head|btts|both teams to score|over 2\.5|under 2\.5|over 1\.5|under 3\.5|1x2|asian handicap|double chance|draw no bet|clean sheet|goalscorer|yellow cards|red cards|corners stats|football match|match prediction)\b/i;
+  /\b(football|soccer|premier league|la liga|serie a|bundesliga|ligue 1|champions league|europa league|conference league|afcon|caf champions|caf|afc|concacaf|conmebol|ofc|world cup|copa america|championship|eredivisie|primeira liga|scottish premiership|saudi pro league|j1 league|j-league|zambia super league|k league|mls|brasileirao|copa libertadores|fifa|uefa|epl|efl|fa cup|carabao cup|copa del rey|dfb pokal|fixture|fixtures|lineup|lineups|starting xi|team news|press conference|injured players|injury|injuries|suspension|suspended|xg|xga|npxg|ppda|expected goals|h2h|head to head|btts|both teams to score|over 2\.5|under 2\.5|over 1\.5|under 3\.5|1x2|asian handicap|double chance|draw no bet|clean sheet|goalscorer|shots on target|sot|corners|offsides|fouls|tackles|yellow cards|red cards|referee|football match|match prediction|match preview)\b/i;
 
 const KNOWN_FOOTBALL_CLUBS_REGEX =
-  /\b(arsenal|chelsea|liverpool|manchester united|man united|manchester city|man city|tottenham|aston villa|newcastle united|west ham|brighton|everton|real madrid|barcelona|atletico madrid|bayern munich|borussia dortmund|bayer leverkusen|juventus|inter milan|ac milan|napoli|roma|psg|paris saint[- ]germain|olympique lyon|marseille|benfica|porto|sporting cp|ajax|psv|al ahly|zamalek|wydad|mamelodi sundowns|flamengo|palmeiras|boca juniors|river plate|ulsan hd|jeonbuk)\b/i;
+  /\b(arsenal|chelsea|liverpool|manchester united|man united|man utd|manchester city|man city|tottenham|spurs|aston villa|newcastle united|newcastle|west ham|brighton|everton|wolves|bournemouth|fulham|brentford|crystal palace|nottingham forest|real madrid|barcelona|atletico madrid|sevilla|real sociedad|athletic bilbao|villarreal|bayern munich|borussia dortmund|bayer leverkusen|rb leipzig|juventus|inter milan|ac milan|napoli|roma|lazio|atalanta|fiorentina|psg|paris saint[- ]germain|olympique lyon|marseille|monaco|lille|benfica|porto|sporting cp|ajax|psv|feyenoord|celtic|rangers|galatasaray|fenerbahce|al ahly|zamalek|wydad|raja casablanca|mamelodi sundowns|orlando pirates|kaizer chiefs|zesco united|power dynamos|nkana|flamengo|palmeiras|boca juniors|river plate|corinthians|sao paulo|ulsan hd|jeonbuk|al hilal|al nassr)\b/i;
 
 const MATCHUP_VS_REGEX = /\bvs\.?\b|\bversus\b/i;
 const MATCHUP_SPORTS_CONTEXT_REGEX =
-  /\b(match|game|fixture|prediction|predict|odds|form|standings|table|goals|score|scores|injuries|lineup|h2h|kickoff|fc|cf)\b/i;
+  /\b(match|game|fixture|prediction|predict|preview|odds|form|standings|table|goals|score|scores|injuries|injury|lineup|team news|h2h|kickoff|corners|cards|referee|fc|cf)\b/i;
 
 const LIVE_SCORE_KEYWORDS_REGEX =
   /\b(live score|live scores|score today|halftime|full time|kickoff today|today's matches|matches today)\b/i;
@@ -139,6 +160,7 @@ const LIVE_NEWS_CATEGORY_QUERIES = {
 
 const searchCache = new InMemoryTTLCache({ defaultTtlMs: CACHE_TTLS.GENERAL_SEARCH, maxEntries: 400 });
 const articleCache = new InMemoryTTLCache({ defaultTtlMs: CACHE_TTLS.NEWS_INTEL, maxEntries: 200 });
+const footballWireCache = new InMemoryTTLCache({ defaultTtlMs: 2 * 60 * 1000, maxEntries: 20 });
 const staleFallbackCache = new InMemoryTTLCache({
   defaultTtlMs: STALE_FALLBACK_MAX_AGE_MS,
   maxEntries: 200,
@@ -196,12 +218,19 @@ function recordProviderFailure(name, errorMessage, httpStatus = null) {
     lower.includes('enotfound') ||
     lower.includes('econnrefused') ||
     lower.includes('fetch failed') ||
+    lower.includes('unreachable') ||
     st.consecutiveFailures >= 2;
 
   if (isQuotaOrAuth || isRateLimit || isTransientUnreachable) {
+    const isUnreachableHost =
+      lower.includes('enotfound') ||
+      lower.includes('econnrefused') ||
+      lower.includes('fetch failed') ||
+      lower.includes('unreachable');
     const cooldownRec = recordProviderCooldown(name, {
       httpStatus,
       reason: st.lastError,
+      cooldownMs: name === 'searxng' && isUnreachableHost ? 15 * 60 * 1000 : null,
     });
     if (cooldownRec?.cooldownUntilMs) {
       st.cooldownUntil = cooldownRec.cooldownUntilMs;
@@ -422,32 +451,95 @@ function timeRangeToDays(timeRange) {
   }
 }
 
+const FOOTBALL_INTEL_SIGNAL_REGEX =
+  /\b(injur(?:y|ed|ies)|ruled out|doubtful|fitness|suspend(?:ed|sion)|ban(?:ned)?|line[- ]?up|starting xi|predicted xi|team news|confirmed|xg|expected goals|corners?|cards?|yellow|red|offsides?|fouls?|tackles?|shots? on target|referee|odds|handicap|btts|h2h|head[- ]to[- ]head|preview|press conference)\b/gi;
+
+function extractMatchupTeams(query) {
+  if (typeof query !== 'string') return null;
+  const m = query.match(/([a-z][a-z\s.'-]{1,32}?)\s+(?:vs\.?|versus|v)\s+([a-z][a-z\s.'-]{1,32})/i);
+  if (!m) return null;
+  const noise = /\b(injury|injuries|team|news|predicted|lineup|odds|stats|xg|preview|prediction|match|football|soccer|today|live|scores?|h2h|corners?|cards?|referee|premier|league|champions|cup|la|liga|serie|bundesliga)\b/gi;
+  const cleanSide = (s) =>
+    s
+      .replace(noise, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  const a = cleanSide(m[1]);
+  const b = cleanSide(m[2]);
+  if (a.length < 3 || b.length < 3) return null;
+  return [a, b];
+}
+
+function isRedirectWrapperUrl(rawUrl) {
+  const host = getHostname(rawUrl);
+  if (host === 'news.google.com') return true;
+  if (host === 'bing.com' && String(rawUrl).includes('/news/apiclick.aspx')) return true;
+  return false;
+}
+
 function resolveFootballSignalScore(url) {
   const host = getHostname(url);
   const idx = FOOTBALL_HIGH_SIGNAL_DOMAINS.findIndex(
     (domain) => host === domain || host.endsWith(`.${domain}`),
   );
-  return idx === -1 ? 0 : FOOTBALL_HIGH_SIGNAL_DOMAINS.length - idx;
+  return idx === -1 ? 0 : Math.max(2, FOOTBALL_HIGH_SIGNAL_DOMAINS.length - idx);
 }
 
-function computeRelevanceScore(item, queryTokens, footballMode) {
+function computeRelevanceScore(item, queryTokens, footballMode, matchupTeams = null) {
   let score = 0;
   const consensusCount = Array.isArray(item.corroboratedBy) ? item.corroboratedBy.length : 1;
   score += (consensusCount - 1) * 18;
   if (item.verified) score += 12;
-  if (item.publishedAt) score += 5;
+
+  // Freshness scoring (crucial for injuries, predicted XIs, odds & team news)
+  if (item.publishedAt) {
+    score += 5;
+    const ts = Date.parse(item.publishedAt);
+    if (!Number.isNaN(ts)) {
+      const ageHours = (Date.now() - ts) / (60 * 60 * 1000);
+      if (ageHours >= -2 && ageHours <= 24) score += 16;
+      else if (ageHours <= 72) score += 11;
+      else if (ageHours <= 168) score += 6;
+      else if (ageHours > 180 * 24) score -= 10;
+    }
+  }
 
   const titleLower = String(item.title || '').toLowerCase();
+  const contentLower = String(item.snippet || item.content || '').toLowerCase();
+  const combined = `${titleLower} ${contentLower}`;
   const urlLower = String(item.url || '').toLowerCase();
+
   let tokenMatches = 0;
   for (const tok of queryTokens) {
     if (titleLower.includes(tok)) tokenMatches += 2;
-    else if (urlLower.includes(tok)) tokenMatches += 1;
+    else if (urlLower.includes(tok)) tokenMatches += 1.5;
+    else if (contentLower.includes(tok)) tokenMatches += 0.75;
   }
-  score += Math.min(tokenMatches * 3, 20);
+  score += Math.min(tokenMatches * 3, 24);
 
   if (footballMode) {
-    score += resolveFootballSignalScore(item.url) * 3;
+    score += resolveFootballSignalScore(item.url) * 1.5;
+
+    // Penalize unwrapped redirect wrappers so real publisher URLs always rank higher
+    if (isRedirectWrapperUrl(item.url)) score -= 8;
+
+    // Exact matchup verification: prevent "Man Utd vs Arsenal" beating "Arsenal vs Chelsea"
+    if (matchupTeams && matchupTeams.length === 2) {
+      const [teamA, teamB] = matchupTeams;
+      const hasA = combined.includes(teamA) || urlLower.includes(teamA.replace(/\s+/g, '-'));
+      const hasB = combined.includes(teamB) || urlLower.includes(teamB.replace(/\s+/g, '-'));
+      if (hasA && hasB) score += 28;
+      else if (hasA || hasB) score -= 4;
+      else score -= 18;
+    }
+
+    // Boost genuine football intel terms (injuries, XI, xG, corners, cards, referee, odds)
+    const intelHits = combined.match(FOOTBALL_INTEL_SIGNAL_REGEX);
+    if (intelHits) {
+      const uniqueHits = new Set(intelHits.map((m) => m.toLowerCase()));
+      score += Math.min(uniqueHits.size * 4, 16);
+    }
   }
   return score;
 }
@@ -650,14 +742,22 @@ const searchProviders = {
         endpoint.searchParams.set('time_range', timeRange);
       }
 
-      const response = await fetchWithTimeout(
-        endpoint.toString(),
-        {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-        },
-        Math.min(timeoutMs, 5000),
-      );
+      let response;
+      try {
+        response = await fetchWithTimeout(
+          endpoint.toString(),
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+          Math.min(timeoutMs, 5000),
+        );
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        const causeCode = err?.cause?.code || err?.cause?.message || '';
+        const suffix = causeCode ? ` (${causeCode})` : '';
+        throw makeProviderError(`SearXNG unreachable at ${baseUrl}${suffix}`);
+      }
 
       if (!response.ok) {
         const errorBody = await response.text().catch(() => '');
@@ -847,7 +947,7 @@ const searchProviders = {
   google_news_rss: {
     name: 'google_news_rss',
     isConfigured: () => true, // Zero-key live RSS headlines fallback
-    async execute(query, { maxResults, timeRange, includeDomains, excludeDomains, timeoutMs }) {
+    async execute(query, { maxResults, mode, timeRange, includeDomains, excludeDomains, timeoutMs }) {
       const effectiveQuery = applyDomainOperatorsToQuery(query, includeDomains, excludeDomains);
       const whenSuffix =
         timeRange === 'day'
@@ -857,11 +957,100 @@ const searchProviders = {
             : timeRange === 'month'
               ? ' when:30d'
               : '';
-      const rssUrl = new URL('https://news.google.com/rss/search');
-      rssUrl.searchParams.set('q', `${effectiveQuery}${whenSuffix}`.trim());
-      rssUrl.searchParams.set('hl', 'en-US');
-      rssUrl.searchParams.set('gl', 'US');
-      rssUrl.searchParams.set('ceid', 'US:en');
+      const isFootball = mode === 'football' || isFootballQuery(query);
+
+      const fetchRss = async (qStr) => {
+        const rssUrl = new URL('https://news.google.com/rss/search');
+        rssUrl.searchParams.set('q', qStr.trim());
+        // Use en-GB for global football coverage (far richer EPL/UCL/CAF/La Liga/Serie A results)
+        rssUrl.searchParams.set('hl', isFootball ? 'en-GB' : 'en-US');
+        rssUrl.searchParams.set('gl', isFootball ? 'GB' : 'US');
+        rssUrl.searchParams.set('ceid', isFootball ? 'GB:en' : 'US:en');
+
+        const response = await fetchWithTimeout(
+          rssUrl.toString(),
+          {
+            method: 'GET',
+            headers: {
+              Accept: 'application/rss+xml, application/xml, text/xml',
+              'User-Agent': 'Mozilla/5.0 (compatible; Apex90NewsBot/1.0)',
+            },
+          },
+          Math.min(timeoutMs, 6000),
+        );
+
+        if (!response.ok) {
+          throw makeProviderError(`Google News RSS returned HTTP ${response.status}`, response.status);
+        }
+
+        const xml = await response.text();
+        const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)];
+        const parsed = [];
+
+        for (const match of items) {
+          if (parsed.length >= maxResults) break;
+          const block = match[1];
+          const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '';
+          const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
+          const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
+          const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
+          const sourceMatch = block.match(/<source(?:\s+url=["']([^"']+)["'])?[^>]*>([\s\S]*?)<\/source>/i);
+
+          const url = sanitizeHttpUrl(decodeHtmlEntities(rawLink.trim()));
+          if (!url) continue;
+
+          const cleanTitle = compactText(stripHtml(rawTitle), 160) || url;
+          const publisher = sourceMatch?.[2]
+            ? compactText(stripHtml(sourceMatch[2]), 60)
+            : getHostname(url);
+          const sourceDomainUrl = sourceMatch?.[1] ? sanitizeHttpUrl(decodeHtmlEntities(sourceMatch[1])) : null;
+          const faviconUrl = resolveFaviconUrl(sourceDomainUrl || url);
+
+          let publishedAt = null;
+          if (rawPubDate) {
+            const ts = Date.parse(rawPubDate.trim());
+            if (!Number.isNaN(ts)) {
+              publishedAt = new Date(ts).toISOString();
+            }
+          }
+
+          const cleanDesc = compactText(stripHtml(rawDesc), 230) || cleanTitle;
+          parsed.push({
+            title: cleanTitle,
+            url,
+            publisher,
+            publishedAt,
+            content: cleanDesc,
+            snippet: cleanDesc,
+            favicon: faviconUrl,
+            provider: 'google_news_rss',
+          });
+        }
+
+        return parsed;
+      };
+
+      const withWhen = await fetchRss(`${effectiveQuery}${whenSuffix}`);
+      if (withWhen.length > 0 || !whenSuffix) {
+        return withWhen;
+      }
+      return fetchRss(effectiveQuery);
+    },
+  },
+
+  bing_news_rss: {
+    name: 'bing_news_rss',
+    isConfigured: () => true, // Zero-key live Bing News RSS fallback
+    async execute(query, { maxResults, mode, includeDomains, excludeDomains, timeoutMs }) {
+      const effectiveQuery = applyDomainOperatorsToQuery(query, includeDomains, excludeDomains);
+      const rssUrl = new URL('https://www.bing.com/news/search');
+      rssUrl.searchParams.set('q', effectiveQuery.trim());
+      rssUrl.searchParams.set('format', 'rss');
+      const isFootball = mode === 'football' || isFootballQuery(query);
+      rssUrl.searchParams.set('setlang', isFootball ? 'en-gb' : 'en-us');
+      if (isFootball) {
+        rssUrl.searchParams.set('cc', 'GB');
+      }
 
       const response = await fetchWithTimeout(
         rssUrl.toString(),
@@ -869,14 +1058,15 @@ const searchProviders = {
           method: 'GET',
           headers: {
             Accept: 'application/rss+xml, application/xml, text/xml',
-            'User-Agent': 'Mozilla/5.0 (compatible; NewsSearchBot/1.0)',
+            'Accept-Language': isFootball ? 'en-GB,en;q=0.9' : 'en-US,en;q=0.9',
+            'User-Agent': 'Mozilla/5.0 (compatible; Apex90NewsBot/1.0)',
           },
         },
         Math.min(timeoutMs, 6000),
       );
 
       if (!response.ok) {
-        throw makeProviderError(`Google News RSS returned HTTP ${response.status}`, response.status);
+        throw makeProviderError(`Bing News RSS returned HTTP ${response.status}`, response.status);
       }
 
       const xml = await response.text();
@@ -890,18 +1080,26 @@ const searchProviders = {
         const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
         const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
         const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
-        const sourceMatch = block.match(/<source(?:\s+url=["']([^"']+)["'])?[^>]*>([\s\S]*?)<\/source>/i);
+        const rawSource = block.match(/<News:Source>([\s\S]*?)<\/News:Source>/i)?.[1] || '';
 
-        const url = sanitizeHttpUrl(rawLink.trim());
-        if (!url) continue;
+        // CRITICAL FIX: decode HTML entities (&amp; -> &) BEFORE extracting Bing's real target URL
+        const decodedLink = decodeHtmlEntities(rawLink.trim());
+        let extractedUrl = sanitizeHttpUrl(decodedLink);
+        if (extractedUrl && extractedUrl.includes('bing.com/news/apiclick.aspx')) {
+          try {
+            const inner = new URL(extractedUrl).searchParams.get('url');
+            const safeInner = inner ? sanitizeHttpUrl(inner) : null;
+            if (safeInner) extractedUrl = safeInner;
+          } catch {
+            // Keep outer link only if URL parser rejects query param
+          }
+        }
+        if (!extractedUrl) continue;
 
-        const cleanTitle = compactText(stripHtml(rawTitle), 160) || url;
-        const publisher = sourceMatch?.[2]
-          ? compactText(stripHtml(sourceMatch[2]), 60)
-          : getHostname(url);
-        const sourceDomainUrl = sourceMatch?.[1] ? sanitizeHttpUrl(sourceMatch[1]) : null;
-        const faviconUrl = resolveFaviconUrl(sourceDomainUrl || url);
-
+        const cleanTitle = compactText(stripHtml(rawTitle), 160) || extractedUrl;
+        const publisher = rawSource
+          ? compactText(stripHtml(rawSource), 60)
+          : getHostname(extractedUrl);
         let publishedAt = null;
         if (rawPubDate) {
           const ts = Date.parse(rawPubDate.trim());
@@ -909,17 +1107,16 @@ const searchProviders = {
             publishedAt = new Date(ts).toISOString();
           }
         }
-
         const cleanDesc = compactText(stripHtml(rawDesc), 230) || cleanTitle;
         parsed.push({
           title: cleanTitle,
-          url,
+          url: extractedUrl,
           publisher,
           publishedAt,
           content: cleanDesc,
           snippet: cleanDesc,
-          favicon: faviconUrl,
-          provider: 'google_news_rss',
+          favicon: resolveFaviconUrl(extractedUrl),
+          provider: 'bing_news_rss',
         });
       }
 
@@ -927,20 +1124,145 @@ const searchProviders = {
     },
   },
 
+  football_wire_rss: {
+    name: 'football_wire_rss',
+    isConfigured: () => true, // Zero-key direct BBC Sport + Sky Sports + Guardian football feeds
+    async execute(query, { maxResults, timeoutMs }) {
+      const feeds = [
+        { name: 'BBC Sport', url: 'https://feeds.bbci.co.uk/sport/football/rss.xml' },
+        { name: 'Sky Sports', url: 'https://www.skysports.com/rss/12040' },
+        { name: 'The Guardian', url: 'https://www.theguardian.com/football/rss' },
+      ];
+
+      const { value: allItems } = await footballWireCache.getOrCompute(
+        'football-wire-v1',
+        2 * 60 * 1000,
+        async () => {
+          const fetched = await Promise.all(
+            feeds.map(async (feed) => {
+              try {
+                const res = await fetchWithTimeout(
+                  feed.url,
+                  {
+                    method: 'GET',
+                    headers: {
+                      Accept: 'application/rss+xml, application/xml, text/xml',
+                      'User-Agent': 'Mozilla/5.0 (compatible; Apex90NewsBot/1.0)',
+                    },
+                  },
+                  Math.min(timeoutMs || 4500, 4500),
+                );
+                if (!res.ok) return [];
+                const xml = await res.text();
+                const items = [...xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)];
+                return items
+                  .slice(0, 35)
+                  .map((m) => {
+                    const block = m[1];
+                    const rawTitle = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i)?.[1] || '';
+                    const rawLink = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i)?.[1] || '';
+                    const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
+                    const rawDesc = block.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1] || '';
+                    const url = sanitizeHttpUrl(decodeHtmlEntities(rawLink.trim()));
+                    if (!url) return null;
+                    const title = compactText(stripHtml(rawTitle), 160) || url;
+                    const snippet = compactText(stripHtml(rawDesc), 260) || title;
+                    let publishedAt = null;
+                    if (rawPubDate) {
+                      const ts = Date.parse(rawPubDate.trim());
+                      if (!Number.isNaN(ts)) publishedAt = new Date(ts).toISOString();
+                    }
+                    return {
+                      title,
+                      url,
+                      publisher: feed.name,
+                      publishedAt,
+                      content: snippet,
+                      snippet,
+                      favicon: resolveFaviconUrl(url),
+                      provider: 'football_wire_rss',
+                    };
+                  })
+                  .filter(Boolean);
+              } catch {
+                return [];
+              }
+            }),
+          );
+          return fetched.flat();
+        },
+      );
+
+      if (!Array.isArray(allItems) || allItems.length === 0) return [];
+
+      const stopWords = new Set(['football', 'soccer', 'news', 'latest', 'team', 'match', 'today', 'live', 'stats', 'preview', 'predicted', 'lineup', 'injuries', 'injury', 'odds', 'and', 'the', 'for', 'with', 'from']);
+      const tokens = String(query || '')
+        .toLowerCase()
+        .split(/\W+/)
+        .filter((t) => t.length >= 3 && !stopWords.has(t));
+      const matchupTeams = extractMatchupTeams(query);
+
+      if (tokens.length === 0) {
+        return allItems
+          .slice()
+          .sort((a, b) => (Date.parse(b.publishedAt || '') || 0) - (Date.parse(a.publishedAt || '') || 0))
+          .slice(0, maxResults);
+      }
+
+      const scored = allItems
+        .map((item) => {
+          const hay = `${item.title} ${item.snippet}`.toLowerCase();
+          let hits = 0;
+          for (const tok of tokens) {
+            if (hay.includes(tok)) hits += 1;
+          }
+          if (matchupTeams) {
+            const hasA = hay.includes(matchupTeams[0]);
+            const hasB = hay.includes(matchupTeams[1]);
+            if (hasA && hasB) hits += 4;
+            else if (hasA || hasB) hits += 1;
+          }
+          return { item, hits };
+        })
+        .filter((entry) => entry.hits > 0)
+        .sort((a, b) => {
+          if (b.hits !== a.hits) return b.hits - a.hits;
+          return (Date.parse(b.item.publishedAt || '') || 0) - (Date.parse(a.item.publishedAt || '') || 0);
+        });
+
+      return scored.slice(0, maxResults).map((s) => s.item);
+    },
+  },
+
   gemini_grounding: {
     name: 'gemini_grounding',
     isConfigured: () => Boolean(normalizeSearchApiKey(process.env.GEMINI_API_KEY)),
-    async execute(query, { maxResults, timeoutMs }) {
+    async execute(query, { maxResults, focus, timeoutMs }) {
       const client = getGroundingAiClient();
       if (!client) {
         throw makeProviderError('GEMINI_API_KEY is not configured for Search Grounding');
       }
+      const focusPromptMap = {
+        injuries: 'Summarize confirmed injuries, suspensions, doubts, and manager fitness updates with dates.',
+        lineups: 'Summarize predicted starting XIs, confirmed lineups, and key tactical absences.',
+        odds_markets: 'Summarize latest 1X2, over/under goals, BTTS, Asian handicap, corners, and cards market context.',
+        odds_xg: 'Summarize expected goals (xG/xGA), shooting volume, and market odds value indicators.',
+        stats: 'Summarize home/away goals, xG, shots on target, corners, fouls, offsides, and half-time trends.',
+        tactics: 'Summarize formation matchups, pressing style, set-piece strength, and tactical mismatches.',
+        referee: 'Summarize the assigned referee, cards per game, fouls per game, and penalty tendencies.',
+        corners_cards: 'Summarize team corners won/conceded, fouls, yellow/red card averages, and booking angles.',
+        h2h: 'Summarize recent head-to-head results, scorelines, and recurring trends between the sides.',
+      };
+      const detailInstruction =
+        focusPromptMap[focus] ||
+        'Summarize confirmed team updates, recent form, key statistics, and verified match facts concisely.';
+
       const timeoutToken = Symbol('gemini_grounding_timeout');
       const perCallTimeout = Math.max(3000, Math.min(timeoutMs || 7000, 9000));
       const response = await Promise.race([
         client.models.generateContent({
           model: 'gemini-3.5-flash-lite',
-          contents: `Search live web news and team updates for: ${query}. Summarize confirmed injuries, suspensions, probable lineups, and recent form concisely.`,
+          contents: `Search live web sources for: ${query}. ${detailInstruction}`,
           config: {
             tools: [{ googleSearch: {} }],
           },
@@ -1058,20 +1380,30 @@ function formatSearchOutputs(query, normalizedResults) {
  * Determines engine order while prioritizing healthy (non-cooled-down) configured engines
  * and placing cooled-down engines at the tail as last-resort fallbacks.
  */
-function buildEngineRotation({ provider, deepAnalysis, topic }) {
-  const zeroKeyOrder = [
-    ...(topic === 'news' ? ['google_news_rss'] : []),
-    'duckduckgo',
-    ...(searchProviders.searxng.isConfigured() ? ['searxng'] : []),
-  ];
+function buildEngineRotation({ provider, deepAnalysis, topic, mode }) {
+  const isFootball = mode === 'football';
+  const zeroKeyOrder = isFootball
+    ? [
+        'google_news_rss',
+        'bing_news_rss',
+        'football_wire_rss',
+        'duckduckgo',
+        ...(searchProviders.searxng.isConfigured() ? ['searxng'] : []),
+        ...(searchProviders.gemini_grounding.isConfigured() ? ['gemini_grounding'] : []),
+      ]
+    : [
+        ...(topic === 'news' ? ['google_news_rss', 'bing_news_rss'] : []),
+        'duckduckgo',
+        ...(topic !== 'news' ? ['bing_news_rss', 'google_news_rss'] : []),
+        ...(searchProviders.searxng.isConfigured() ? ['searxng'] : []),
+        ...(searchProviders.gemini_grounding.isConfigured() ? ['gemini_grounding'] : []),
+      ];
   const apiOrder = ['tavily', 'serper'].filter((p) => searchProviders[p].isConfigured());
   const requested = provider && searchProviders[provider] ? provider : null;
 
   let baseOrder;
   if (requested) {
-    const rest = [...zeroKeyOrder, ...apiOrder, ...(topic !== 'news' ? ['google_news_rss'] : [])].filter(
-      (p) => p !== requested,
-    );
+    const rest = [...zeroKeyOrder, ...apiOrder].filter((p) => p !== requested);
     baseOrder = [requested, ...new Set(rest)];
   } else if ((deepAnalysis || topic === 'news') && apiOrder.length > 0) {
     baseOrder = [...apiOrder, ...zeroKeyOrder];
@@ -1080,7 +1412,15 @@ function buildEngineRotation({ provider, deepAnalysis, topic }) {
   }
 
   const healthy = baseOrder.filter((eng) => !isProviderInCooldown(eng));
-  return healthy.length > 0 ? healthy : baseOrder.filter((eng) => eng === 'duckduckgo' || eng === 'google_news_rss');
+  return healthy.length > 0
+    ? healthy
+    : baseOrder.filter(
+        (eng) =>
+          eng === 'google_news_rss' ||
+          eng === 'bing_news_rss' ||
+          eng === 'football_wire_rss' ||
+          eng === 'duckduckgo',
+      );
 }
 
 async function runSingleEngine(providerName, query, options) {
@@ -1126,13 +1466,18 @@ async function runSingleEngine(providerName, query, options) {
     };
   } catch (err) {
     const isTimeout = err?.name === 'AbortError';
-    const message = isTimeout ? `Timed out after ${options.timeoutMs}ms` : err?.message || 'Search error';
-    const httpStatus =
+    const causeDetail =
+      err?.message === 'fetch failed' && (err?.cause?.code || err?.cause?.message)
+        ? `fetch failed (${err.cause.code || err.cause.message})`
+        : err?.message || 'Search error';
+    const message = isTimeout ? `Timed out after ${options.timeoutMs}ms` : causeDetail;
+    const rawStatus =
       typeof err?.httpStatus === 'number'
         ? err.httpStatus
         : typeof err?.status === 'number'
           ? err.status
           : null;
+    const httpStatus = rawStatus && rawStatus > 0 ? rawStatus : null;
     recordProviderFailure(providerName, message, httpStatus);
     return {
       ok: false,
@@ -1229,7 +1574,7 @@ async function verifyTopResults(results, bypassCache = false, limit = 3, timeout
   const verifications = await Promise.race([
     Promise.all(
       targets.map((item) => {
-        if (getHostname(item.url) === 'news.google.com') {
+        if (isRedirectWrapperUrl(item.url)) {
           return Promise.resolve(null);
         }
         return getVerifiedArticle(item.url, item.title, bypassCache, timeoutMs).catch(() => null);
@@ -1371,33 +1716,93 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
   let engineOpts = buildEngineOpts(deepAnalysis);
 
   const queriesToRun = [cleanQuery];
+  const matchupTeams = footballMode ? extractMatchupTeams(cleanQuery) : null;
+  const runParallelFootballFeeds = footballMode && !provider && includeDomains.length === 0;
+
   if (footballMode && includeDomains.length === 0) {
-    let focusSuffix = 'stats form xG';
+    // Domain-scoped stat query ONLY helps web-index engines (Tavily/Serper/DDG/SearXNG), NOT RSS news feeds!
+    let focusSuffix = 'stats form xG team news';
     let domainFilter =
       '(site:sofascore.com OR site:fbref.com OR site:footystats.org OR site:flashscore.com OR site:whoscored.com OR site:transfermarkt.com OR site:oddspedia.com)';
 
     if (focus === 'injuries' || focus === 'lineups') {
       focusSuffix = 'injuries suspensions team news predicted lineup';
-      domainFilter = '(site:transfermarkt.com OR site:whoscored.com OR site:sportsmole.co.uk)';
+      domainFilter = '(site:transfermarkt.com OR site:whoscored.com OR site:sportsmole.co.uk OR site:bbc.co.uk OR site:skysports.com)';
     } else if (focus === 'odds_markets' || focus === 'odds_xg') {
       focusSuffix = 'betting odds asian handicap over under btts corners cards';
-      domainFilter = '(site:oddspedia.com OR site:flashscore.com OR site:oddsportal.com)';
+      domainFilter = '(site:oddspedia.com OR site:flashscore.com OR site:oddsportal.com OR site:sportsgambler.com)';
     } else if (focus === 'stats' || focus === 'tactics') {
       focusSuffix = 'xG home away splits half time goals corners cards averages';
-      domainFilter = '(site:fbref.com OR site:sofascore.com OR site:footystats.org)';
+      domainFilter = '(site:fbref.com OR site:sofascore.com OR site:footystats.org OR site:understat.com)';
+    } else if (focus === 'referee') {
+      focusSuffix = 'referee appointed cards fouls average stats';
+      domainFilter = '(site:whoscored.com OR site:transfermarkt.com OR site:footystats.org)';
+    } else if (focus === 'corners_cards') {
+      focusSuffix = 'corners cards fouls offsides average per game stats';
+      domainFilter = '(site:footystats.org OR site:sofascore.com OR site:fbref.com)';
     }
 
     if (typeof options.customDomainFilter === 'string' && options.customDomainFilter.trim()) {
       domainFilter = options.customDomainFilter.trim();
     }
 
-    const enrichedQuery = clampQueryLength(`${cleanQuery} ${focusSuffix} ${domainFilter}`);
-    queriesToRun.push(enrichedQuery);
+    // Only append raw site: filters when a web-index engine is healthy; otherwise keep query clean for RSS feeds!
+    const hasHealthyWebIndex = ['tavily', 'serper', 'searxng', 'duckduckgo'].some(
+      (eng) => searchProviders[eng]?.isConfigured() && !isProviderInCooldown(eng),
+    );
+    if (hasHealthyWebIndex && !runParallelFootballFeeds) {
+      queriesToRun.push(clampQueryLength(`${cleanQuery} ${focusSuffix} ${domainFilter}`));
+    }
   }
 
   const batch = [];
-  for (const q of queriesToRun) {
-    batch.push(await executeQueryWithFallback(q, engineOpts));
+  if (runParallelFootballFeeds) {
+    // Run elite live football sources IN PARALLEL so every matchup gets cross-source corroboration in <1s
+    const parallelEngines = [
+      'google_news_rss',
+      'bing_news_rss',
+      'football_wire_rss',
+      ...(['tavily', 'serper', 'gemini_grounding'].filter(
+        (eng) => searchProviders[eng]?.isConfigured() && !isProviderInCooldown(eng),
+      )),
+    ];
+    const cleanFocusQuery =
+      focus === 'injuries' || focus === 'lineups'
+        ? `${cleanQuery} team news`
+        : focus === 'stats' || focus === 'corners_cards'
+          ? `${cleanQuery} stats preview`
+          : cleanQuery;
+    const parallelRes = await Promise.all(
+      parallelEngines.map((eng) =>
+        runSingleEngine(eng, eng === 'football_wire_rss' ? cleanQuery : cleanFocusQuery, {
+          ...engineOpts,
+          mode: 'football',
+          timeoutMs: Math.min(timeoutMs, 5500),
+          maxResults: Math.max(requestedMaxResults, 6),
+        }).then((outcome) => ({
+          ok: outcome.ok,
+          provider: eng,
+          results: outcome.results,
+          attempts: [
+            {
+              provider: eng,
+              ok: outcome.ok,
+              latencyMs: outcome.latencyMs,
+              resultCount: outcome.results.length,
+              error: outcome.error,
+            },
+          ],
+          cached: false,
+          latencyMs: outcome.latencyMs,
+          error: outcome.error,
+        })),
+      ),
+    );
+    batch.push(...parallelRes);
+  } else {
+    for (const q of queriesToRun) {
+      batch.push(await executeQueryWithFallback(q, engineOpts));
+    }
   }
 
   // Merge, deduplicate, and preserve richest content/dates + multi-engine corroboration
@@ -1458,6 +1863,7 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
     const nextEngine = buildEngineRotation(engineOpts).find(
       (eng) =>
         eng !== 'duckduckgo' &&
+        (eng !== 'searxng' || provider === 'searxng') &&
         !providersUsedSet.has(eng) &&
         searchProviders[eng]?.isConfigured() &&
         !isProviderInCooldown(eng),
@@ -1479,7 +1885,9 @@ export async function searchWeb(queryOrParams, maybeOptions = {}) {
 
   let mergedResults = [...mergedMap.values()];
   mergedResults.sort(
-    (a, b) => computeRelevanceScore(b, queryTokens, footballMode) - computeRelevanceScore(a, queryTokens, footballMode),
+    (a, b) =>
+      computeRelevanceScore(b, queryTokens, footballMode, matchupTeams) -
+      computeRelevanceScore(a, queryTokens, footballMode, matchupTeams),
   );
   mergedResults = mergedResults.slice(0, maxResults + (footballMode ? 2 : 0));
 
@@ -1747,10 +2155,37 @@ function buildBroadNewsFallbackQuery(query) {
   return clampQueryLength(
     String(query || '')
       .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
-      .replace(/\b(manager press conference|suspension|suspended)\b/gi, ' ')
+      .replace(
+        /\b(manager press conference|manager quotes|predicted lineups?|head to head|suspensions?|suspended|injuries|injury|form|preview|team news|odds|lines|stats)\b/gi,
+        ' ',
+      )
       .replace(/\s+/g, ' ')
       .trim(),
   );
+}
+
+function buildStrictNewsQueryCandidates({ cleanQuery, broadenedQuery, homeTeam, awayTeam, competition }) {
+  const candidates = [];
+  const pushUnique = (q) => {
+    const cleaned = clampQueryLength(String(q || '').replace(/\s+/g, ' ').trim());
+    if (cleaned && !candidates.includes(cleaned)) {
+      candidates.push(cleaned);
+    }
+  };
+  const h = String(homeTeam || '').trim();
+  const a = String(awayTeam || '').trim();
+  const comp = String(competition || '').trim();
+
+  if (h && a) {
+    pushUnique(`${h} vs ${a}`);
+    pushUnique(`${h} ${a} ${comp && comp.toLowerCase() !== 'unspecified competition' ? comp : 'football'}`);
+  }
+  pushUnique(broadenedQuery);
+  pushUnique(cleanQuery);
+  if (h) pushUnique(`${h} football news`);
+  if (a) pushUnique(`${a} football news`);
+
+  return candidates;
 }
 
 /**
@@ -1816,9 +2251,17 @@ export async function searchStrictWebNews(
   );
   const liveFallbackCandidates = _providersMap
     ? []
-    : ['google_news_rss', 'duckduckgo', 'gemini_grounding'].filter((p) =>
+    : ['google_news_rss', 'bing_news_rss', 'football_wire_rss', 'duckduckgo', 'gemini_grounding'].filter((p) =>
         Boolean(providerRegistry[p]?.isConfigured?.()),
       );
+
+  const queryFallbacks = buildStrictNewsQueryCandidates({
+    cleanQuery,
+    broadenedQuery,
+    homeTeam,
+    awayTeam,
+    competition,
+  });
 
   const baseConfigured = [...paidCandidates, ...liveFallbackCandidates];
 
@@ -1917,7 +2360,7 @@ export async function searchStrictWebNews(
         if (!_providersMap) {
           await paceProviderCall(`web:${providerName}`, 200);
         }
-        let queryToRun = cleanQuery;
+        let queryToRun = isZeroKeyFallback ? queryFallbacks[0] || cleanQuery : cleanQuery;
         let rawResults = await providerImpl.execute(queryToRun, {
           maxResults: effectiveMaxResults,
           searchDepth: 'basic',
@@ -1932,24 +2375,28 @@ export async function searchStrictWebNews(
           ? rawResults.filter((r) => r && typeof r.url === 'string' && r.url.startsWith('http'))
           : [];
 
-        // If a strict query with date/press-conference terms returns 0 on RSS/DDG, retry with broadened fixture query
-        if (validResults.length === 0 && isZeroKeyFallback && broadenedQuery && broadenedQuery !== cleanQuery) {
-          if (!_providersMap) {
-            await paceProviderCall(`web:${providerName}`, 200);
+        // If a query returns 0 on zero-key RSS feeds, progressively broaden to matchup / team news
+        if (validResults.length === 0 && isZeroKeyFallback) {
+          for (const fallbackQ of queryFallbacks) {
+            if (fallbackQ === queryToRun) continue;
+            if (!_providersMap) {
+              await paceProviderCall(`web:${providerName}`, 120);
+            }
+            queryToRun = fallbackQ;
+            rawResults = await providerImpl.execute(queryToRun, {
+              maxResults: effectiveMaxResults,
+              searchDepth: 'basic',
+              topic,
+              timeRange,
+              includeDomains: [],
+              excludeDomains: [],
+              timeoutMs: effectiveTimeoutMs,
+            });
+            validResults = Array.isArray(rawResults)
+              ? rawResults.filter((r) => r && typeof r.url === 'string' && r.url.startsWith('http'))
+              : [];
+            if (validResults.length > 0) break;
           }
-          queryToRun = broadenedQuery;
-          rawResults = await providerImpl.execute(queryToRun, {
-            maxResults: effectiveMaxResults,
-            searchDepth: 'basic',
-            topic,
-            timeRange,
-            includeDomains: [],
-            excludeDomains: [],
-            timeoutMs: effectiveTimeoutMs,
-          });
-          validResults = Array.isArray(rawResults)
-            ? rawResults.filter((r) => r && typeof r.url === 'string' && r.url.startsWith('http'))
-            : [];
         }
 
         const latency = Date.now() - t0;
@@ -2128,6 +2575,7 @@ export async function checkWebNewsProvidersHealth({ probe = true, timeoutMs = 45
       tavilyConfigured ? 'tavily' : null,
       serperConfigured ? 'serper' : null,
       'google_news_rss',
+      'bing_news_rss',
       'duckduckgo',
       searchProviders.gemini_grounding.isConfigured() ? 'gemini_grounding' : null,
     ].filter(Boolean);
@@ -2189,24 +2637,31 @@ export function getSearchServiceStatus() {
   };
 
   return {
-    activeProvider: 'duckduckgo + google_news_rss (free primary)',
+    activeProvider: 'google_news_rss + bing_news_rss + football_wire_rss (BBC/Sky/Guardian)',
     fallbackChain: [
-      'duckduckgo',
       'google_news_rss',
+      'bing_news_rss',
+      'football_wire_rss',
+      'duckduckgo',
       ...(searxConfigured ? ['searxng'] : []),
+      ...(searchProviders.gemini_grounding.isConfigured() ? ['gemini_grounding'] : []),
       'tavily',
       'serper',
     ],
     providers: [
-      buildProviderStatus('duckduckgo', true, 'Free / Unlimited'),
-      buildProviderStatus('google_news_rss', true, 'Free Live News RSS'),
+      buildProviderStatus('google_news_rss', true, 'Free Live News RSS (en-GB)'),
+      buildProviderStatus('bing_news_rss', true, 'Free Live News RSS (unwrapped URLs)'),
+      buildProviderStatus('football_wire_rss', true, 'Free BBC Sport + Sky + Guardian Wire'),
+      buildProviderStatus('duckduckgo', true, 'Free / Unlimited Web Index'),
       buildProviderStatus('searxng', searxConfigured, 'Self-Hosted (SEARXNG_URL)'),
+      buildProviderStatus('gemini_grounding', searchProviders.gemini_grounding.isConfigured(), 'Gemini Google Search Grounding'),
       buildProviderStatus('tavily', searchProviders.tavily.isConfigured(), 'Free Tier API'),
       buildProviderStatus('serper', searchProviders.serper.isConfigured(), '2,500 free queries'),
     ],
     footballDomains: FOOTBALL_HIGH_SIGNAL_DOMAINS,
     cache: searchCache.getStats(),
     articleCache: articleCache.getStats(),
+    footballWireCache: footballWireCache.getStats(),
     sqliteLookupCache: getProviderLookupCacheStats(),
     activeCooldowns: listProviderCooldowns(),
     timeoutMs: DEFAULT_TIMEOUT_MS,

@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ArrowUpRight, CheckCircle2, Layers, ShieldAlert, TrendingUp } from 'lucide-react';
+import { ArrowUpRight, Check, CheckCircle2, Copy, Download, Layers, ShieldAlert, TrendingUp } from 'lucide-react';
 import type { FormResult, PredictionCardData, SearchSource } from '../types/chat';
 import { MarkdownWithCitations } from './MarkdownWithCitations';
+import { TeamCrest } from './TeamCrest';
+import { TeamsPropsDrawer } from './TeamsPropsDrawer';
 import { TeamPerformanceSparkline } from './TeamPerformanceSparkline';
 import { WinProbabilityChart } from './WinProbabilityChart';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
@@ -51,6 +53,36 @@ function toFairOdds(percent: number): string {
 
 function formatLocalKickoff(kickoff: string): string {
   return formatZambiaDateTimeCAT(kickoff);
+}
+
+function escapeCsvCell(raw: string | number | boolean | null | undefined): string {
+  const str = raw === null || raw === undefined ? '' : String(raw);
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function buildVerdictBrief(card: PredictionCardData): string {
+  const kickoffCat = formatLocalKickoff(card.kickoff);
+  const statusTag =
+    card.dataStatus === 'NO_DATA' || card.dataStatus === 'UNVERIFIED' || card.verdictAction === 'PASS'
+      ? `PASS (${card.dataStatus || 'UNVERIFIED'})`
+      : card.decisionBadgeLabel || card.decision || 'REVIEW';
+  const lines = [
+    `${card.homeTeam.name} vs ${card.awayTeam.name}`,
+    `${card.competition} · ${kickoffCat}`,
+    `Decision: ${statusTag} · Volatility: ${card.riskLevel}`,
+  ];
+  if (card.picks?.primary) {
+    lines.push(`Primary Pick: ${card.picks.primary.value} (${card.picks.primary.confidence})`);
+  }
+  if (card.topPick && (!card.picks?.primary || card.topPick.selection !== card.picks.primary.value)) {
+    lines.push(`Top Catalog Pick: ${card.topPick.market} — ${card.topPick.selection} (${card.topPick.hitRate.toFixed(1)}%)`);
+  }
+  lines.push(`Verified Sources: ${card.sources.length}`);
+  if (card.skipReason) {
+    lines.push(`Note: ${card.skipReason}`);
+  }
+  return lines.join('\n');
 }
 
 function getVerdictTextStyle(verdict: string): string {
@@ -132,6 +164,80 @@ export function PredictionCard({
   const [showAllScanned, setShowAllScanned] = useState(false);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
   const [marketTableScope, setMarketTableScope] = useState<'eligible' | 'full_catalog'>('eligible');
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [activeCardTab, setActiveCardTab] = useState<'overview' | 'teams'>('overview');
+
+  const safeFixtureId = (() => {
+    const datePart = String(card.kickoff || '').slice(0, 10).replace(/[^0-9-]/g, '') || 'tbc';
+    const hSlug = card.homeTeam.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'home';
+    const aSlug = card.awayTeam.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'away';
+    return `${datePart}__${hSlug}__vs__${aSlug}`;
+  })();
+
+  const handleCopyBrief = async () => {
+    try {
+      await navigator.clipboard.writeText(buildVerdictBrief(card));
+      setCopyState('copied');
+      window.setTimeout(() => setCopyState('idle'), 2000);
+    } catch {
+      setCopyState('error');
+      window.setTimeout(() => setCopyState('idle'), 2500);
+    }
+  };
+
+  const handleDownloadCsv = () => {
+    const header = [
+      'Category',
+      'Market',
+      'Selection',
+      'Probability/Confidence',
+      'Fair Odds',
+      'Status/Rating',
+      'Sample Found',
+      'Sample Required',
+    ];
+    let rows: (string | number | null | undefined)[][] = [];
+    if (catalogBreakdown.length > 0) {
+      rows = catalogBreakdown.map((r) => [
+        r.categoryName,
+        r.marketName,
+        r.selection || '—',
+        r.probability !== null && Number.isFinite(r.probability) ? `${r.probability.toFixed(1)}%` : '—',
+        r.probability !== null && Number.isFinite(r.probability) && r.probability > 0 ? toFairOdds(r.probability) : '—',
+        r.availabilityStatus,
+        r.foundCount,
+        r.requiredCount,
+      ]);
+    } else if (analyzedMarkets.length > 0) {
+      rows = analyzedMarkets.map((m) => [
+        m.category,
+        m.marketCategory || m.category,
+        m.selection,
+        m.confidence,
+        '—',
+        m.verdict,
+        m.foundCount ?? '',
+        m.requiredCount ?? '',
+      ]);
+    } else {
+      rows = marketList.map((p) => [p.label, p.label, p.value, p.confidence, '—', card.decision || 'REVIEW', '', '']);
+    }
+
+    const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const slug = `${card.homeTeam.name}-vs-${card.awayTeam.name}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    link.href = url;
+    link.download = `apex90-${slug || 'match'}-markets.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
   const visibleAnalyzedMarkets = showAllScanned ? analyzedMarkets : analyzedMarkets.slice(0, 8);
   const filteredCatalogRows = catalogBreakdown.filter((row) => {
     if (selectedCategoryFilter !== 'all' && row.categoryId !== selectedCategoryFilter) return false;
@@ -140,19 +246,25 @@ export function PredictionCard({
   });
   const visibleCatalogRows = showAllScanned ? filteredCatalogRows : filteredCatalogRows.slice(0, 12);
   const decision = card.decision;
-  const decisionLabel =
-    card.decisionBadgeLabel ||
-    (decision === 'NO PICK' ? 'NO PICK (Insufficient Evidence)' : decision);
+  const isUnverifiedData =
+    card.dataStatus === 'NO_DATA' ||
+    card.dataStatus === 'UNVERIFIED' ||
+    card.verdictAction === 'PASS';
+  const decisionLabel = isUnverifiedData
+    ? `PASS (${card.dataStatus || 'UNVERIFIED'})`
+    : card.decisionBadgeLabel ||
+      (decision === 'NO PICK' ? 'NO PICK (Insufficient Evidence)' : decision);
 
-  const decisionBannerStyle =
-    decision === 'STRONG PICK'
+  const decisionBannerStyle = isUnverifiedData
+    ? 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-100'
+    : decision === 'STRONG PICK'
       ? 'border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-700/70 dark:bg-emerald-950/50 dark:text-emerald-100'
       : decision === 'LEAN'
         ? 'border-blue-300 bg-blue-50 text-blue-950 dark:border-blue-700/70 dark:bg-blue-950/50 dark:text-blue-100'
         : 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-100';
 
   const verdictToneClass =
-    card.predictable === false || decision === 'NO PICK'
+    isUnverifiedData || card.predictable === false || decision === 'NO PICK'
       ? 'apex-verdict-skip'
       : decision === 'LEAN'
         ? 'apex-verdict-lean'
@@ -195,9 +307,11 @@ export function PredictionCard({
 
         <div className="relative grid grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 py-5 text-center sm:gap-4 sm:px-5 sm:py-6">
           <div className="flex flex-col items-center gap-2 min-w-0">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-blue-400/40 bg-blue-500/15 font-mono text-sm font-bold tracking-wider text-blue-200 sm:h-12 sm:w-12">
-              {card.homeTeam.short}
-            </div>
+            <TeamCrest
+              src={card.homeTeam.crestUrl}
+              teamName={card.homeTeam.name}
+              size="lg"
+            />
             <div className="w-full truncate font-display text-xl font-bold tracking-tight text-white sm:text-[28px]">
               {card.homeTeam.name}
             </div>
@@ -215,9 +329,11 @@ export function PredictionCard({
           </div>
 
           <div className="flex flex-col items-center gap-2 min-w-0">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-violet-400/40 bg-violet-500/15 font-mono text-sm font-bold tracking-wider text-violet-200 sm:h-12 sm:w-12">
-              {card.awayTeam.short}
-            </div>
+            <TeamCrest
+              src={card.awayTeam.crestUrl}
+              teamName={card.awayTeam.name}
+              size="lg"
+            />
             <div className="w-full truncate font-display text-xl font-bold tracking-tight text-white sm:text-[28px]">
               {card.awayTeam.name}
             </div>
@@ -227,6 +343,57 @@ export function PredictionCard({
         </div>
       </div>
 
+      {/* Match Card Tabs: Overview | Teams (27) */}
+      <div className="flex items-center gap-4 border-b border-slate-200 bg-white/90 px-4 sm:px-5 dark:border-slate-800 dark:bg-slate-900/70" role="tablist" aria-label="Match detail sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeCardTab === 'overview'}
+          onClick={() => setActiveCardTab('overview')}
+          className={`border-b-2 py-2.5 text-xs font-semibold transition-colors ${
+            activeCardTab === 'overview'
+              ? 'border-emerald-600 text-emerald-700 dark:border-emerald-400 dark:text-emerald-300'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          Overview
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeCardTab === 'teams'}
+          onClick={() => setActiveCardTab('teams')}
+          className={`border-b-2 py-2.5 text-xs font-semibold transition-colors ${
+            activeCardTab === 'teams'
+              ? 'border-emerald-600 text-emerald-700 dark:border-emerald-400 dark:text-emerald-300'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          Teams (27)
+        </button>
+      </div>
+
+      {activeCardTab === 'teams' ? (
+        <TeamsPropsDrawer
+          fixtureId={safeFixtureId}
+          homeTeam={card.homeTeam.name}
+          awayTeam={card.awayTeam.name}
+          homeCrestUrl={card.homeTeam.crestUrl}
+          awayCrestUrl={card.awayTeam.crestUrl}
+          onSelectMarketKey={
+            onEvaluateTargetMarket
+              ? (marketKey) =>
+                  onEvaluateTargetMarket(
+                    card.homeTeam.name,
+                    card.awayTeam.name,
+                    card.competition,
+                    marketKey,
+                  )
+              : undefined
+          }
+        />
+      ) : (
+        <>
       {/* Calibrated Evidence Gate Decision Strip */}
       {decisionLabel && (
         <div className="px-4 py-3.5 sm:px-5">
@@ -235,9 +402,9 @@ export function PredictionCard({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-mono font-bold tracking-wide">
-                {decision === 'STRONG PICK' ? (
+                {!isUnverifiedData && decision === 'STRONG PICK' ? (
                   <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
-                ) : decision === 'LEAN' ? (
+                ) : !isUnverifiedData && decision === 'LEAN' ? (
                   <TrendingUp className="h-4 w-4 text-blue-700 dark:text-blue-400 shrink-0" aria-hidden="true" />
                 ) : (
                   <ShieldAlert className="h-4 w-4 text-amber-700 dark:text-amber-400 shrink-0" aria-hidden="true" />
@@ -252,6 +419,20 @@ export function PredictionCard({
                 </span>
               )}
             </div>
+            {(card.dataSource || card.fetchedAt || card.dataStatus) && (
+              <div className="mt-1 font-mono text-[10px] opacity-80 tabular-nums">
+                {card.dataStatus ? `Status: ${card.dataStatus}` : null}
+                {card.dataSource ? `${card.dataStatus ? ' · ' : ''}Source: ${card.dataSource}` : null}
+                {card.fetchedAt
+                  ? `${card.dataStatus || card.dataSource ? ' · ' : ''}Fetched: ${formatLocalKickoff(card.fetchedAt)}`
+                  : null}
+              </div>
+            )}
+            {isUnverifiedData && (
+              <p className="mt-1.5 leading-relaxed text-amber-900 dark:text-amber-200">
+                <strong className="font-semibold">Stage 4 PASS Enforced:</strong> Verified fixture data is missing or stale ({card.dataStatus || 'UNVERIFIED'}). No pick is issued.
+              </p>
+            )}
             {card.isCompleteCheck === false && card.checkStatus && (
               <p className="mt-1.5 leading-relaxed text-amber-900 dark:text-amber-200">
                 <strong className="font-semibold">⏳ Incomplete Check:</strong> Missing{' '}
@@ -940,8 +1121,37 @@ export function PredictionCard({
       </div>
 
       {/* Tactical Match Verdict */}
-      <div className="px-4 py-4 space-y-2 sm:px-5">
-        <span className="block text-xs font-semibold text-slate-800 dark:text-slate-100">Analyst &amp; Evidence Gate Explanation</span>
+      <div className="px-4 py-4 space-y-3 sm:px-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">Analyst &amp; Evidence Gate Explanation</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCopyBrief}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {copyState === 'copied' ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{copyState === 'error' ? 'Copy failed' : 'Copy Brief'}</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadCsv}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export CSV</span>
+            </button>
+          </div>
+        </div>
         <div className="rounded-xl bg-slate-50 p-3.5 text-sm leading-relaxed text-slate-700 dark:bg-slate-900/70 dark:text-slate-300">
           <MarkdownWithCitations
             text={card.analysis}
@@ -987,6 +1197,8 @@ export function PredictionCard({
             })}
           </div>
         </div>
+      )}
+        </>
       )}
     </section>
   );

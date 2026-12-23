@@ -105,7 +105,9 @@ export function initServiceWorker(): void {
 
         registration.update().catch(() => undefined);
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        console.error('Apex 90 service worker registration failed:', err);
+      });
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && navigator.onLine && swRegistration) {

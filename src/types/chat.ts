@@ -323,15 +323,23 @@ export interface PredictionCardData {
   competition: string;
   kickoff: string;
   riskLevel: 'Low' | 'Medium' | 'High';
+  dataSource?: string | null;
+  fetchedAt?: string | null;
+  dataStatus?: 'OK' | 'UNVERIFIED' | 'NO_DATA' | string;
+  verdictAction?: 'PICK' | 'PASS' | string;
   homeTeam: {
     name: string;
     short: string;
+    teamId?: string | number | null;
+    crestUrl?: string | null;
     form: FormResult[];
     performanceHistory?: MatchPerformancePoint[];
   };
   awayTeam: {
     name: string;
     short: string;
+    teamId?: string | number | null;
+    crestUrl?: string | null;
     form: FormResult[];
     performanceHistory?: MatchPerformancePoint[];
   };
@@ -434,6 +442,27 @@ export interface PredictionCardData {
   }>;
 }
 
+export interface SlipDiagnostics {
+  discovered_total: number;
+  raw_feed_records: number;
+  duplicates_merged: number;
+  upcoming_eligible: number;
+  excluded_live_or_ft: number;
+  excluded_by_window: number;
+  excluded_by_league: number;
+  excluded_by_gate: number;
+  skipped_beyond_shortlist: number;
+  quarantined: number;
+  quarantined_discovery: number;
+  quarantined_data_abstain: number;
+  league_capped: number;
+  strict_qualified: number;
+  relaxed_qualified: number;
+  strict_selected: number;
+  relaxed_selected: number;
+  reconciled_discovery_ok: boolean;
+}
+
 export interface BetSlipLeg {
   legNumber: number;
   matchId: string;
@@ -449,6 +478,9 @@ export interface BetSlipLeg {
   fairOdds: number;
   certaintyScore: number;
   slipScore: number;
+  gate_tier?: 'STRICT' | 'RELAXED';
+  below_threshold?: boolean;
+  threshold_note?: string | null;
   sampleDepth: {
     homeMatches: number;
     awayMatches: number;
@@ -462,8 +494,19 @@ export interface BetSlipLeg {
   rationale: string;
 }
 
+export interface AbstainedLeg {
+  status: 'ABSTAIN';
+  homeTeam: string;
+  awayTeam: string;
+  competition: string;
+  kickoffUtc: string;
+  reason: string;
+  data_gaps: string[];
+}
+
 export interface BetSlipResponse {
   ok: boolean;
+  ruleset_version?: string;
   brand: string;
   tagline?: string;
   slipId: string;
@@ -489,8 +532,21 @@ export interface BetSlipResponse {
   targetMarketCategory?: string | null;
   unavailableNotice?: string | null;
   minHitRate: number;
-  requestedSize: 5 | 10;
+  requestedSize: number;
   qualifiedCount: number;
+  coverage_status?: 'FULL' | 'PARTIAL' | 'EMPTY';
+  shortfall_reason?: string | null;
+  gate_mode?: 'STRICT' | 'RELAXED';
+  gate_mode_used?: 'STRICT' | 'RELAXED' | 'MIXED';
+  allow_relaxed_fallback?: boolean;
+  below_threshold_count?: number;
+  window_hours?: number;
+  requested_window_hours?: number;
+  auto_widened?: boolean;
+  auto_widen_steps_tried?: number[];
+  auto_widen_notice?: string | null;
+  include_all_tracked_leagues?: boolean;
+  diagnostics?: SlipDiagnostics;
   evaluatedCandidates: number;
   averageLegHitRate: number;
   combinedEmpiricalProbability: number;
@@ -498,6 +554,7 @@ export interface BetSlipResponse {
   shortfallNote: string | null;
   archivedLegsCount?: number;
   legs: BetSlipLeg[];
+  abstained_legs?: AbstainedLeg[];
   sources: SearchSource[];
   cached?: boolean;
 }
@@ -688,8 +745,16 @@ export interface FixtureItem {
   elapsed?: number | null;
   homeTeam: string;
   awayTeam: string;
+  homeTeamId?: string | number | null;
+  awayTeamId?: string | number | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
+  crest_url?: { home?: string | null; away?: string | null } | string | null;
   score: string | null;
   provider: string;
+  data_source?: string | null;
+  fetched_at?: string | null;
+  dataStatus?: 'OK' | 'UNVERIFIED' | 'NO_DATA' | string;
 }
 
 export interface FixturesResponse {
@@ -1002,6 +1067,14 @@ export interface LiveMatchSnapshot {
   country: string;
   homeTeam: string;
   awayTeam: string;
+  homeTeamId?: string | number | null;
+  awayTeamId?: string | number | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
+  crest_url?: { home?: string | null; away?: string | null } | null;
+  data_source?: string | null;
+  fetched_at?: string | null;
+  dataStatus?: 'OK' | 'UNVERIFIED' | 'NO_DATA' | string;
   status: string;
   isLive: boolean;
   isFinished: boolean;
@@ -1179,6 +1252,14 @@ export interface ScreenshotFixtureGateResult {
   rawAwayTeam?: string;
   homeTeam: string;
   awayTeam: string;
+  homeTeamId?: string | number | null;
+  awayTeamId?: string | number | null;
+  homeCrestUrl?: string | null;
+  awayCrestUrl?: string | null;
+  data_source?: string | null;
+  fetched_at?: string | null;
+  dataStatus?: 'OK' | 'UNVERIFIED' | 'NO_DATA' | string;
+  verdictAction?: 'PICK' | 'PASS' | string;
   competition: string;
   kickoffCat: string;
   checkStatus: PredictionCardData['checkStatus'];
@@ -1486,6 +1567,8 @@ export interface StagedZmwLeg {
   selection: string;
   certaintyScore: number;
   odds: number;
+  tier?: 'STRICT' | 'FALLBACK' | 'BASELINE';
+  lowData?: boolean;
   source?: 'screenshot_queue' | 'prediction_card' | 'slip_builder';
 }
 
@@ -1587,3 +1670,210 @@ export interface MemoryUsedSummary {
   is_pinned: number;
 }
 
+export interface TeamPropLineSnapshot {
+  fixture_id: string;
+  market_key: string;
+  line_value: number | null;
+  over_odds: number | null;
+  under_odds: number | null;
+  is_locked: boolean;
+  can_publish: boolean;
+  status: 'OPEN' | 'LOCKED';
+  lock_reason: string | null;
+  provider_source: string;
+  fetched_at_cat: string;
+  provenance: string;
+}
+
+export interface TeamPropBaselineInfo {
+  value: number | null;
+  sampleCount: number;
+  available: boolean;
+  scope: 'FT' | '1H';
+}
+
+export interface TeamPropMarketEntry {
+  order: number;
+  market_key: string;
+  name: string;
+  market_group: 'TEAMS_PROPS';
+  side: 'HOME' | 'AWAY' | '1ST_HALF_HOME' | '1ST_HALF_AWAY' | null;
+  side_scope: string;
+  metric: string;
+  line_type: 'OVER_UNDER' | 'ASSIST_COUNT';
+  half_scope: 'FT' | '1H';
+  statDomain: string;
+  nullableLines: boolean;
+  is_locked: boolean;
+  open_lines_count: number;
+  total_lines_count: number;
+  provider_source: string;
+  fetched_at_cat: string;
+  provenance: string;
+  baseline: TeamPropBaselineInfo;
+  lines: TeamPropLineSnapshot[];
+}
+
+export interface FixtureTeamsPropsResponse {
+  ok: boolean;
+  fixture_id: string;
+  market_group: 'TEAMS_PROPS';
+  market_key_filter: string | null;
+  homeTeam: string | null;
+  awayTeam: string | null;
+  crest_url: {
+    home: string | null;
+    away: string | null;
+  };
+  data_source: string;
+  fetched_at: string | null;
+  fetched_at_cat: string;
+  dataStatus: 'OK' | 'UNVERIFIED' | 'NO_DATA';
+  summary: {
+    totalMarkets: number;
+    openMarkets: number;
+    lockedMarkets: number;
+  };
+  stageConflicts?: {
+    enforcePass: boolean;
+    decision: 'ALLOW' | 'PASS';
+    status: string;
+    globalReasons: string[];
+    teamPropsSummary?: {
+      total: number;
+      publishableCount: number;
+      lockedCount: number;
+    };
+  };
+  markets: TeamPropMarketEntry[];
+  error?: string;
+}
+
+export interface DynamicEdgeBaselineMetric {
+  rate: number | null;
+  sampleCount: number;
+  historicalRate?: number | null;
+  livePacePer90?: number | null;
+  available: boolean;
+  source: string;
+}
+
+export interface DynamicEdgeSideBaselines {
+  goals: DynamicEdgeBaselineMetric;
+  shots: DynamicEdgeBaselineMetric;
+  shots_on_target: DynamicEdgeBaselineMetric;
+  corners: DynamicEdgeBaselineMetric;
+  offsides: DynamicEdgeBaselineMetric;
+  fouls: DynamicEdgeBaselineMetric;
+  tackles: DynamicEdgeBaselineMetric;
+  goal_kicks?: DynamicEdgeBaselineMetric;
+  throw_ins?: DynamicEdgeBaselineMetric;
+  posts_crossbars?: DynamicEdgeBaselineMetric;
+}
+
+export interface DynamicEdgeBaselines {
+  home: DynamicEdgeSideBaselines;
+  away: DynamicEdgeSideBaselines;
+  match: {
+    goals: DynamicEdgeBaselineMetric;
+    corners: DynamicEdgeBaselineMetric;
+  };
+}
+
+export interface DynamicEdgeSelectedPick {
+  market_key: string;
+  market_name: string;
+  metric: string;
+  side: string;
+  scope: string;
+  direction: 'OVER' | 'UNDER';
+  line_value: number;
+  line_label: string;
+  bookmaker_odds: number;
+  baseline_rate: number;
+  baseline_source: string;
+  sample_count: number;
+  baseline_prob_pct: number;
+  implied_prob_pct: number;
+  fair_implied_prob_pct: number;
+  vig_pct: number | null;
+  variance: number;
+  variance_pct: number;
+  provider_source: string;
+  provenance: string;
+  clears_gate: boolean;
+}
+
+export interface ProductionValidationReport {
+  passed: boolean;
+  auto_pass: boolean;
+  checks: {
+    fixture_metadata: boolean;
+    team_names: boolean;
+    market_lines: boolean;
+    odds: boolean;
+    team_baselines: boolean;
+    data_status_verified: boolean;
+  };
+  counts: {
+    raw_odds_rows: number;
+    recognized_lines: number;
+    unlocked_odds_lines: number;
+  };
+  missing_essentials: string[];
+}
+
+export interface Stage1SideSnapshot {
+  goals: number | null;
+  goalsSamples?: number;
+  shots: number | null;
+  shotsSamples?: number;
+  shots_on_target: number | null;
+  corners: number | null;
+  cornersSamples?: number;
+  offsides: number | null;
+  fouls: number | null;
+  tackles: number | null;
+}
+
+export interface Stage1BaselineSnapshot {
+  home: Stage1SideSnapshot;
+  away: Stage1SideSnapshot;
+}
+
+export interface DynamicEdgeEvaluationResponse {
+  ok: boolean;
+  fixture_id: string;
+  homeTeam: string | null;
+  awayTeam: string | null;
+  evaluated_at_cat?: string;
+  dataStatus?: 'OK' | 'UNVERIFIED' | 'NO_DATA';
+  data_source?: string;
+  threshold_pct?: number;
+  decision: 'PUBLISH' | 'PASS';
+  auto_pass?: boolean;
+  calculations_executed?: boolean;
+  confidence: 'HIGH' | null;
+  verdict: string;
+  validation?: ProductionValidationReport;
+  selected_edge: DynamicEdgeSelectedPick | null;
+  audit?: {
+    total_evaluated_lines: number;
+    qualifying_count: number;
+    markets_checked: string[];
+    skipped: {
+      lockedOrMissingOdds: number;
+      missingBaseline: number;
+      insufficientSamples: number;
+      belowThreshold: number;
+    };
+    top_rejected_variance_pct: number | null;
+  };
+  baselines?: DynamicEdgeBaselines | null;
+  stage1_snapshot?: Stage1BaselineSnapshot;
+  crest_url?: {
+    home: string | null;
+    away: string | null;
+  };
+  error?: string;
+}

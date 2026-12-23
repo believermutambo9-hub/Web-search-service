@@ -24,6 +24,7 @@ import type {
   StagedZmwLeg,
 } from '../types/chat';
 import { PredictionCard } from './PredictionCard';
+import { TeamCrest } from './TeamCrest';
 
 interface ScreenshotResultCardProps {
   report: ScreenshotPredictResponse;
@@ -335,17 +336,21 @@ function FixtureGateSection({
     { status?: string; ok?: boolean; detail?: string; reason?: string } | undefined
   >;
 
-  const hasOutcome = Boolean(result.predictable && result.singleOutcome);
+  const isUnverifiedData =
+    result.dataStatus === 'NO_DATA' || result.dataStatus === 'UNVERIFIED';
+  const hasOutcome = Boolean(result.predictable && result.singleOutcome && !isUnverifiedData);
   const outcome = result.singleOutcome;
   const completedChecks = result.checkStatus?.completedCount ?? 0;
   const totalChecks = result.checkStatus?.totalChecks ?? 4;
   const researchLog = result.deepResearchLog || null;
 
-  const blockingDetail = !result.isCompleteCheck
-    ? result.diagnosticReport ||
-      `Incomplete 4-Check Verification Gate (${completedChecks}/${totalChecks} checks passed).`
-    : result.predictionCard?.skipReason ||
-      'No market across the full 220-market catalog met the 76% Apex 90 certainty gate.';
+  const blockingDetail = isUnverifiedData
+    ? `Stage 4 PASS (${result.dataStatus}): Verified source data is missing or stale. No pick issued.`
+    : !result.isCompleteCheck
+      ? result.diagnosticReport ||
+        `Incomplete 4-Check Verification Gate (${completedChecks}/${totalChecks} checks passed).`
+      : result.predictionCard?.skipReason ||
+        'No market across the full 220-market catalog met the 76% Apex 90 certainty gate.';
 
   return (
     <div className={compactHeader ? 'pt-3 space-y-3.5' : 'px-4 py-4 sm:px-5 space-y-4'}>
@@ -367,9 +372,20 @@ function FixtureGateSection({
               <span aria-hidden="true">·</span>
               <span>{result.kickoffCat || result.extractedFixture.matchDateCat || 'CAT (UTC+2)'}</span>
             </div>
-            <h3 className="font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
-              {result.homeTeam} <span className="text-slate-400 font-normal">vs</span>{' '}
-              {result.awayTeam}
+            <h3 className="flex flex-wrap items-center gap-2 font-display text-2xl font-bold tracking-tight text-slate-950 dark:text-white">
+              <TeamCrest
+                src={result.homeCrestUrl ?? result.predictionCard?.homeTeam?.crestUrl}
+                teamName={result.homeTeam}
+                size="sm"
+              />
+              <span>{result.homeTeam}</span>
+              <span className="text-slate-400 font-normal">vs</span>
+              <span>{result.awayTeam}</span>
+              <TeamCrest
+                src={result.awayCrestUrl ?? result.predictionCard?.awayTeam?.crestUrl}
+                teamName={result.awayTeam}
+                size="sm"
+              />
             </h3>
           </div>
 
@@ -389,9 +405,11 @@ function FixtureGateSection({
               <span>
                 {hasOutcome
                   ? '✅ Predicted'
-                  : result.isCompleteCheck
-                    ? '⛔ NOT PREDICTABLE'
-                    : '⛔ BLOCKED (INCOMPLETE GATE)'}
+                  : isUnverifiedData
+                    ? `⛔ PASS (${result.dataStatus})`
+                    : result.isCompleteCheck
+                      ? '⛔ NOT PREDICTABLE'
+                      : '⛔ BLOCKED (INCOMPLETE GATE)'}
               </span>
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -501,6 +519,8 @@ function FixtureGateSection({
               SQLite: {researchLog.sqliteCounts.homeGames}H / {researchLog.sqliteCounts.awayGames}A /{' '}
               {researchLog.sqliteCounts.h2hGames} H2H · Web: {researchLog.webNews.articlesCount}{' '}
               ({researchLog.webNews.provider}) · API: {researchLog.footballApi.status}
+              {result.data_source ? ` · Source: ${result.data_source}` : ''}
+              {result.fetched_at ? ` · Fetched: ${result.fetched_at}` : ''}
             </span>
           </div>
 
@@ -729,9 +749,19 @@ function ExpandableQueueRow({
               <span className="font-mono text-xs font-semibold text-slate-400 tabular-nums">
                 #{item.queuePos}
               </span>
+              <TeamCrest
+                src={res?.homeCrestUrl ?? res?.predictionCard?.homeTeam?.crestUrl}
+                teamName={home}
+                size="xs"
+              />
               <span className="font-display text-base font-bold text-slate-950 dark:text-white truncate">
                 {home} vs {away}
               </span>
+              <TeamCrest
+                src={res?.awayCrestUrl ?? res?.predictionCard?.awayTeam?.crestUrl}
+                teamName={away}
+                size="xs"
+              />
             </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
               <span>{comp}</span>

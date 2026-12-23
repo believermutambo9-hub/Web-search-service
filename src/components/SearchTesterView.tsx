@@ -563,9 +563,12 @@ export function SearchTesterView({
                     onChange={(e) => setProvider(e.target.value)}
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   >
-                    <option value="auto">Auto (DuckDuckGo first)</option>
-                    <option value="duckduckgo">DuckDuckGo (Free)</option>
-                    <option value="google_news_rss">Google News RSS (Live News)</option>
+                    <option value="auto">Auto (Parallel football sources)</option>
+                    <option value="football_wire_rss">BBC / Sky / Guardian Wire (Live)</option>
+                    <option value="google_news_rss">Google News RSS (en-GB Football)</option>
+                    <option value="bing_news_rss">Bing News RSS (Unwrapped URLs)</option>
+                    <option value="duckduckgo">DuckDuckGo (Free Web Index)</option>
+                    <option value="gemini_grounding">Gemini Google Search Grounding</option>
                     <option value="searxng">SearXNG (Self-Hosted)</option>
                     <option value="tavily">Tavily</option>
                     <option value="serper">Serper.dev</option>
@@ -668,6 +671,9 @@ export function SearchTesterView({
                   <option value="odds_markets">Market Lines &amp; Odds</option>
                   <option value="injuries">Injuries &amp; Suspensions</option>
                   <option value="lineups">Predicted Lineups</option>
+                  <option value="corners_cards">Corners, Fouls &amp; Cards Props</option>
+                  <option value="referee">Referee &amp; Discipline</option>
+                  <option value="h2h">Head-to-Head History</option>
                   <option value="live_scores">Live Scores</option>
                 </select>
               </div>

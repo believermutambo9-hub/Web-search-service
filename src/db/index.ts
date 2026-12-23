@@ -14,13 +14,21 @@ export const createPool = () => {
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       max: 10,
+      min: 0,
       connectionTimeoutMillis: 15000,
-      idleTimeoutMillis: 30000,
+      idleTimeoutMillis: 10000,
       keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+      allowExitOnIdle: true,
     });
 
     global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+      const summary = extractPgErrorMessage(err);
+      if (isTransientPgConnectionError(err)) {
+        console.warn(`[pg-pool] Idle connection closed by server (${summary}); pool will reconnect on next query.`);
+        return;
+      }
+      console.error(`[pg-pool] Unexpected idle client error: ${summary}`);
     });
   }
   return global._postgresPool;

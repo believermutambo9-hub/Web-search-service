@@ -30,6 +30,7 @@ import { copyTextWithFallback } from '../lib/slipConvert';
 import { formatZambiaDateTimeCAT } from '../utils/zambiaTime';
 import { MarketCatalogBrowser } from './MarketCatalogBrowser';
 import { MatchFeedGrid, type MatchFeedItem } from './MatchFeedGrid';
+import { AnimatedSlipText } from './AnimatedSlipText';
 import { ZmwBankrollTracker } from './ZmwBankrollTracker';
 
 interface BetSlipViewProps {
@@ -1065,7 +1066,13 @@ export function BetSlipView({
                       ? `Partial Slip (${slip.qualifiedCount}/${slip.requestedSize})`
                       : 'Fallback Gate Notice'}
                 </div>
-                <p className="leading-relaxed">{slip.shortfall_reason || slip.shortfallNote}</p>
+                <p className="leading-relaxed">
+                  <AnimatedSlipText
+                    text={slip.shortfall_reason || slip.shortfallNote || ''}
+                    paceMs={260}
+                    className="text-amber-900 dark:text-amber-200"
+                  />
+                </p>
               </div>
             </div>
             {slip.coverage_status !== 'FULL' && ((slip.window_hours ?? windowHours) < 168 || gateModeOption === 'strict_only') && (

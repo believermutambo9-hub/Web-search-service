@@ -186,25 +186,37 @@ export function formatWhatsAppSlipText(
     combinedOdds: number;
     potentialReturn: number;
     slipType: 'SINGLE' | 'MULTIPLE';
+    coverageStatus?: 'FULL' | 'PARTIAL' | 'EMPTY';
+    requestedLegs?: number;
+    currencySymbol?: string;
+    tiers?: Array<'STRICT' | 'FALLBACK' | 'BASELINE' | undefined>;
   }
 ): string {
-  const headerParts = [
-    `Apex 90 — ${opts.slipType === 'SINGLE' ? 'Single' : 'Multiple'} Slip (${legs.length} ${legs.length === 1 ? 'leg' : 'legs'})`,
-  ];
-  if (opts.code) headerParts.push(`Code: ${opts.code}`);
-  const lines = [headerParts.join(' · ')];
-  lines.push('');
-  for (const leg of legs) {
-    lines.push(
-      `${leg.homeTeam} vs ${leg.awayTeam} | ${leg.marketLabel} — ${leg.selectionLabel} @ ${Number(leg.odds).toFixed(2)}`
-    );
-  }
-  lines.push('');
-  lines.push(`Combined Odds: ${opts.combinedOdds.toFixed(2)}x`);
-  if (opts.stake && opts.stake > 0) {
-    lines.push(`Stake: ${opts.stake.toFixed(2)} · Potential Return: ${opts.potentialReturn.toFixed(2)}`);
-  }
-  return lines.join('\n');
+  const currency = opts.currencySymbol ?? 'ZMW ';
+  const coveragePart =
+    opts.coverageStatus && opts.requestedLegs
+      ? `${opts.coverageStatus} ${legs.length}/${opts.requestedLegs}`
+      : `${opts.slipType === 'SINGLE' ? 'SINGLE' : 'MULTIPLE'} ${legs.length} ${legs.length === 1 ? 'leg' : 'legs'}`;
+  const header = opts.code
+    ? `APEX 90 (${opts.code}) — ${coveragePart}`
+    : `APEX 90 — ${coveragePart}`;
+
+  const lines = legs.map((leg, i) => {
+    const tier = opts.tiers?.[i];
+    const tag = tier && tier !== 'STRICT' ? ` [${tier}]` : '';
+    return `${i + 1}. ${leg.homeTeam} vs ${leg.awayTeam} | ${leg.marketLabel}: ${leg.selectionLabel} @ ${Number(leg.odds).toFixed(2)}${tag}`;
+  });
+
+  return [
+    header,
+    ...lines,
+    `Combined Odds: ${opts.combinedOdds.toFixed(2)}`,
+    opts.stake && opts.stake > 0
+      ? `Stake: ${currency}${opts.stake.toFixed(2)} | Est. Return: ${currency}${opts.potentialReturn.toFixed(2)}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 export function buildSwapCandidateKey(homeTeam: string, awayTeam: string): string {

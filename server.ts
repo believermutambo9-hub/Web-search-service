@@ -112,6 +112,7 @@ import {
   createApex90LiveFixtureProvider,
   createSlipGenerateRouter,
 } from './routes/slipGenerateV1.ts';
+import { createSlipStreamRouter } from './routes/slipStreamV1.ts';
 import conversationsMemoryRouter from './routes/conversationsMemory.ts';
 import { pool as pgPool } from './src/db/index.ts';
 import {
@@ -445,9 +446,11 @@ async function startServer() {
   app.use('/api/booking-codes', bookingCodesRouter);
   logger.info('Registered shareable booking code routes: /api/booking-codes/*');
 
-  app.use('/api/v1/slips', createSlipGenerateRouter(pgPool, createApex90LiveFixtureProvider()));
+  const liveSlipFixtureProvider = createApex90LiveFixtureProvider();
+  app.use('/api/v1/slips', createSlipGenerateRouter(pgPool, liveSlipFixtureProvider));
+  app.use('/api/v1/slips', createSlipStreamRouter(liveSlipFixtureProvider));
   app.use('/api/v1/slips', createUniversalSlipsV1Router(pgPool));
-  logger.info('Registered universal bet slip v1 routes (generate + REST + SSE): /api/v1/slips/*');
+  logger.info('Registered universal bet slip v1 routes (generate + stream + REST + SSE): /api/v1/slips/*');
 
   app.use('/api/conversations', conversationsMemoryRouter);
   logger.info('Registered PostgreSQL conversation & pgvector memory routes: /api/conversations/*');

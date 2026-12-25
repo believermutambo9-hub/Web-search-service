@@ -62,7 +62,7 @@ const footballDataHttpCache = new InMemoryTTLCache({
 });
 const footballDataInFlight = new Map();
 const FOOTBALL_DATA_WINDOW_MS = 60 * 1000;
-const FOOTBALL_DATA_MAX_REQ_PER_WINDOW = 8; // Stay safely under free-tier 10 req/min limit
+const FOOTBALL_DATA_MAX_REQ_PER_WINDOW = 6; // Headroom below free-tier 10 req/min limit (shared with live tracker)
 const footballDataReqTimestamps = [];
 
 function resolveFootballDataCacheTtl(urlStr) {
@@ -319,7 +319,7 @@ async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = API_TIMEOUT_M
   }
 
   const runRequest = async () => {
-    const minSpacingMs = isFootballData ? 1200 : 180;
+    const minSpacingMs = isFootballData ? 2200 : 180;
     await paceProviderCall(`fapi:${hostKey}`, minSpacingMs);
 
     if (isFootballData) {

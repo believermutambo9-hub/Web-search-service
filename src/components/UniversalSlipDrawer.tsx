@@ -30,6 +30,8 @@ import {
   type DrawerLiveStatus,
   type DrawerSlipLeg,
 } from '../lib/slipConvert';
+import { LivePredictionStream, type StreamedSlipResult } from './LivePredictionStream';
+import { AnimatedSlipText } from './AnimatedSlipText';
 
 interface UniversalSlipDrawerProps {
   stagedLegs: StagedZmwLeg[];
@@ -38,6 +40,7 @@ interface UniversalSlipDrawerProps {
   swapPool?: BetSlipLeg[];
   mobileNavVisible?: boolean;
   onDesktopOpenChange?: (open: boolean) => void;
+  inline?: boolean;
 }
 
 const CHECKED_STORAGE_KEY = 'apex90_universal_slip_checked_v1';
@@ -92,6 +95,7 @@ export function UniversalSlipDrawer({
   swapPool = [],
   mobileNavVisible = true,
   onDesktopOpenChange,
+  inline = false,
 }: UniversalSlipDrawerProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [desktopOpen, setDesktopOpen] = useState<boolean>(() => {
@@ -572,6 +576,54 @@ export function UniversalSlipDrawer({
     }
   };
 
+  const handleStreamResult = useCallback(
+    (slip: StreamedSlipResult, fromCache?: boolean) => {
+      const nextLegs: StagedZmwLeg[] = (Array.isArray(slip.legs) ? slip.legs : []).map(
+        (leg, idx) => ({
+          id: `stream-${idx}-${leg.homeTeam}-${leg.awayTeam}`
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-'),
+          homeTeam: leg.homeTeam,
+          awayTeam: leg.awayTeam,
+          competition: leg.competition,
+          matchDateCat: leg.kickoffUtc,
+          market: formatCanonicalMarketLabel(leg.marketKey),
+          selection: formatCanonicalSelectionLabel(leg.selectionKey),
+          certaintyScore: Number(leg.certaintyPct || 0),
+          odds: Number(Math.max(1.01, Number(leg.referenceOdds) || 1.25).toFixed(4)),
+          tier: leg.tier,
+          lowData: Boolean(leg.lowData || leg.tier === 'BASELINE'),
+          source: 'slip_builder',
+        })
+      );
+
+      setGenMeta({
+        coverageStatus: slip.coverageStatus,
+        generatedLegs: Number(slip.generatedLegs || 0),
+        requestedLegs: Number(slip.requestedLegs || requestedGenLegs),
+        shortfallReason: slip.shortfallReason ?? null,
+        windowHoursUsed: Number(slip.windowHoursUsed || 72),
+        requestedWindowHours: slip.requestedWindowHours
+          ? Number(slip.requestedWindowHours)
+          : undefined,
+        windowAutoWidened: Boolean(slip.windowAutoWidened),
+        windowNotice: slip.windowNotice ?? null,
+        diagnostics: slip.diagnostics,
+      });
+
+      if (nextLegs.length > 0) {
+        onUpdateStagedLegs(nextLegs);
+        setCheckedIds({});
+        setActiveCode(null);
+      }
+
+      showFeedback(
+        `${slip.coverageStatus}: ${slip.generatedLegs}/${slip.requestedLegs} legs (${slip.windowHoursUsed}h window${fromCache ? ' · cached' : ''}).`
+      );
+    },
+    [onUpdateStagedLegs, requestedGenLegs, showFeedback]
+  );
+
   const handleCopyCode = async () => {
     const codeToCopy = activeCode || codeInput.trim().toUpperCase();
     if (!codeToCopy) {
@@ -598,6 +650,10 @@ export function UniversalSlipDrawer({
       combinedOdds: metrics.combinedOdds,
       potentialReturn: metrics.potentialReturn,
       slipType: metrics.slipType,
+      coverageStatus: genMeta?.coverageStatus,
+      requestedLegs: genMeta?.requestedLegs,
+      currencySymbol: 'ZMW ',
+      tiers: stagedLegs.map((l) => l.tier),
     });
     const ok = await copyTextWithFallback(text);
     if (ok) {
@@ -608,8 +664,8 @@ export function UniversalSlipDrawer({
     }
   };
 
-  const renderDrawerBody = (onClose: () => void, isMobileSheet: boolean) => (
-    <div className="flex h-full flex-col bg-white text-slate-900 dark:bg-[#101725] dark:text-[#F8FAFC]">
+  const renderDrawerBody = (onClose: (() => void) | null, isMobileSheet: boolean) => (
+    <div className="flex h-full min-h-0 flex-col bg-white text-slate-900 dark:bg-[#101725] dark:text-[#F8FAFC]">
       {isMobileSheet && (
         <div className="flex justify-center pt-2.5 pb-1 shrink-0">
           <div className="h-1 w-10 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden="true" />
@@ -657,14 +713,16 @@ export function UniversalSlipDrawer({
               <Trash2 className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close bet slip"
-            className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close bet slip"
+              className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -757,6 +815,16 @@ export function UniversalSlipDrawer({
           </button>
         </div>
 
+        {/* Live SSE Deep-Search Progress Stream */}
+        <div className="mt-2">
+          <LivePredictionStream
+            requestedLegs={requestedGenLegs}
+            allowFallbackTier={allowFallbackTier}
+            predictAllLeagues={predictAllLeagues}
+            onResult={handleStreamResult}
+          />
+        </div>
+
         {genMeta && (
           <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-[#080C14]/70 dark:text-slate-300">
             <div className="flex items-center justify-between gap-2">
@@ -778,12 +846,21 @@ export function UniversalSlipDrawer({
             {genMeta.windowNotice && (
               <div className="mt-1.5 flex items-start gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-2 py-1.5 text-[10px] leading-snug text-sky-900 dark:border-sky-800/80 dark:bg-sky-950/40 dark:text-sky-200">
                 <Info className="mt-0.5 h-3 w-3 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
-                <span>{genMeta.windowNotice}</span>
+                <AnimatedSlipText
+                  text={genMeta.windowNotice}
+                  paceMs={200}
+                  showCursor={false}
+                  className="text-sky-900 dark:text-sky-200"
+                />
               </div>
             )}
             {genMeta.shortfallReason && (
               <p className="mt-1 leading-snug text-slate-600 dark:text-slate-400">
-                {genMeta.shortfallReason}
+                <AnimatedSlipText
+                  text={genMeta.shortfallReason}
+                  paceMs={260}
+                  className="text-slate-600 dark:text-slate-400"
+                />
               </p>
             )}
             {(tierCounts.STRICT > 0 || tierCounts.FALLBACK > 0 || tierCounts.BASELINE > 0) && (
@@ -821,7 +898,14 @@ export function UniversalSlipDrawer({
         {activeCode && (
           <div className="mt-2 flex items-center gap-1.5">
             <div className="min-w-0 flex-1 rounded-lg border border-dashed border-emerald-500/50 bg-emerald-50/70 px-2.5 py-1.5 font-mono text-[11px] font-bold tracking-wider text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-300">
-              CODE: {activeCode}
+              <AnimatedSlipText
+                text={`CODE: ${activeCode}`}
+                mode="word"
+                shimmer
+                paceMs={90}
+                showCursor={false}
+                className="text-emerald-800 dark:text-emerald-300"
+              />
             </div>
             <button
               type="button"
@@ -852,7 +936,7 @@ export function UniversalSlipDrawer({
               Your slip is empty
             </p>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Add selections from Bet Slips or paste a universal booking code above.
+              Tap <strong className="font-semibold text-slate-700 dark:text-slate-200">Run Live Deep Search</strong> or add matches from the feed.
             </p>
           </div>
         ) : (
@@ -932,6 +1016,11 @@ export function UniversalSlipDrawer({
                             {rawStaged.lowData ? ' · LOW DATA' : ''}
                           </span>
                         )}
+                        {rawStaged && rawStaged.certaintyScore > 0 && (
+                          <span className="ml-1.5 font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+                            {rawStaged.certaintyScore.toFixed(0)}%
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-0.5 shrink-0">
@@ -985,26 +1074,32 @@ export function UniversalSlipDrawer({
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="text-slate-600 dark:text-slate-400">Combined Odds</span>
           <span className="font-mono text-sm font-bold text-slate-950 tabular-nums dark:text-white">
-            {metrics.combinedOdds > 0 ? `${metrics.combinedOdds.toFixed(2)}x` : '0.00x'}
+            <AnimatedSlipText
+              text={metrics.combinedOdds > 0 ? `@${metrics.combinedOdds.toFixed(2)}` : '@0.00'}
+              mode="word"
+              shimmer
+              showCursor={false}
+              className="text-slate-950 dark:text-white"
+            />
           </span>
         </div>
 
         <div className="mt-2 grid grid-cols-2 gap-2">
-          <label className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900">
-            <span className="text-slate-500 dark:text-slate-400">Stake</span>
+          <label className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700/80 dark:bg-[#192338]">
+            <span className="text-slate-500 dark:text-slate-400">Stake (ZMW)</span>
             <input
               type="number"
               min="0"
               step="10"
               value={stakeText}
               onChange={(e) => setStakeText(e.target.value)}
-              className="w-20 bg-transparent text-right font-mono text-base sm:text-xs font-semibold text-slate-950 tabular-nums focus:outline-none dark:text-white"
+              className="w-16 bg-transparent text-right font-mono text-base sm:text-xs font-semibold text-slate-950 tabular-nums focus:outline-none dark:text-white"
             />
           </label>
-          <div className="flex flex-col justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-right dark:border-slate-700 dark:bg-slate-900">
-            <span className="text-[10px] leading-none text-slate-500 dark:text-slate-400">Potential Return</span>
+          <div className="flex flex-col justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-right dark:border-slate-700/80 dark:bg-[#192338]">
+            <span className="text-[10px] leading-none text-slate-500 dark:text-slate-400">Est. Return</span>
             <span className="mt-0.5 font-mono text-xs font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
-              {metrics.potentialReturn.toFixed(2)}
+              ZMW {metrics.potentialReturn.toFixed(2)}
             </span>
           </div>
         </div>
@@ -1072,6 +1167,10 @@ export function UniversalSlipDrawer({
       </div>
     </div>
   );
+
+  if (inline) {
+    return renderDrawerBody(null, false);
+  }
 
   return (
     <>
